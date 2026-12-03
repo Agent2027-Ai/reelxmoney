@@ -57,14 +57,27 @@ android {
         applicationId "com.reelxmoney.app"
         minSdk 24
         targetSdk 34
-        versionCode 3
-        versionName "2.0.0"
+        versionCode 4
+        versionName "2.1.0"
+    }
+
+    signingConfigs {
+        release {
+            storeFile file("reelxmoney-release.jks")
+            storePassword "reelxmoney_release_pass"
+            keyAlias "reelxmoney"
+            keyPassword "reelxmoney_release_pass"
+            enableV1Signing true
+            enableV2Signing true
+            enableV3Signing true
+        }
     }
 
     buildTypes {
         release {
+            debuggable false
             minifyEnabled false
-            signingConfig signingConfigs.debug
+            signingConfig signingConfigs.release
         }
     }
 
@@ -93,9 +106,9 @@ write('app/src/main/AndroidManifest.xml', """
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
-        android:label="reelxmoney"
+        android:label="Reelxmoney"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="false">
 
         <activity
             android:name=".MainActivity"
@@ -164,17 +177,6 @@ write('app/src/main/AndroidManifest.xml', """
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
-
-        <!-- On-device Bank & UPI Notification Listener (100% local, zero servers) -->
-        <service
-            android:name=".BankNotificationListener"
-            android:exported="true"
-            android:label="reelxmoney Bank/UPI Auto-Tracker"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-            <intent-filter>
-                <action android:name="android.service.notification.NotificationListenerService" />
-            </intent-filter>
-        </service>
 
     </application>
 </manifest>
@@ -1076,7 +1078,25 @@ write('app/src/main/res/xml/widget_voice_info.xml', """
     android:widgetCategory="home_screen" />
 """)
 
-# 11. Copy launcher icon & bundle all offline web app assets into assets/www/
+# 11. Generate clean Release Keystore (RSA 2048, valid 25 years) if keytool is available
+import subprocess
+jks_path = os.path.join(OUT, 'app', 'reelxmoney-release.jks')
+if not os.path.exists(jks_path):
+    try:
+        subprocess.run([
+            'keytool', '-genkeypair', '-v',
+            '-keystore', jks_path,
+            '-keyalg', 'RSA', '-keysize', '2048', '-validity', '9125',
+            '-alias', 'reelxmoney',
+            '-storepass', 'reelxmoney_release_pass',
+            '-keypass', 'reelxmoney_release_pass',
+            '-dname', 'CN=Reelxmoney, OU=Mobile, O=Reelxmoney, L=Mumbai, S=MH, C=IN'
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print('KEYSTORE_OK:', jks_path)
+    except Exception as e:
+        print('KEYTOOL_SKIP:', e)
+
+# 12. Copy launcher icon & bundle all offline web app assets into assets/www/
 icon_dst = os.path.join(OUT, 'app/src/main/res/mipmap-xxhdpi/ic_launcher.png')
 os.makedirs(os.path.dirname(icon_dst), exist_ok=True)
 shutil.copy2(os.path.join(ROOT, 'icon-512.png'), icon_dst)
