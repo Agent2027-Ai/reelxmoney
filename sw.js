@@ -1,4 +1,4 @@
-const CACHE_NAME = 'reelxmoney-v6';
+const CACHE_NAME = 'reelxmoney-v12';
 const ASSETS = [
   './',
   './index.html',
