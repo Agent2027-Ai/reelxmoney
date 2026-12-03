@@ -1,0 +1,61 @@
+name: Build reelxmoney Android APK
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'build_android_apk.py'
+      - 'index.html'
+      - 'styles.css'
+      - 'js/**'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate Android project with Widgets
+        run: python3 build_android_apk.py
+
+      - name: Build reelxmoney.apk
+        working-directory: android_build
+        run: gradle assembleRelease --no-daemon
+
+      - name: Rename APK
+        run: cp android_build/app/build/outputs/apk/release/app-release.apk reelxmoney.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: reelxmoney-apk
+          path: reelxmoney.apk
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest reelxmoney.apk --clobber
+          else
+            gh release create latest reelxmoney.apk \
+              --title "reelxmoney Android APK" \
+              --notes "Lightweight offline reelxmoney Android APK with Home Screen Balance Widget & Voice Mic Widget."
+          fi
