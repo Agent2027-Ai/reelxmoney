@@ -58,6 +58,18 @@ function toast(msg) {
 
 async function persist() {
   await saveState(state);
+  try {
+    if (window.ReelxAndroid?.syncWidget) {
+      const bal = computeBalances(state);
+      const cur = state.settings.currency || '₹';
+      window.ReelxAndroid.syncWidget(
+        formatMoney(bal.total, cur),
+        formatMoney(bal.bank, cur),
+        formatMoney(bal.upi, cur),
+        formatMoney(bal.cash, cur)
+      );
+    }
+  } catch (_) {}
   scheduleAutoBackup(state, async (ts) => {
     state.settings.lastBackupAt = ts;
     await saveState(state);
