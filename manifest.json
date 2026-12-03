@@ -19,5 +19,30 @@
       "type": "image/png",
       "purpose": "any maskable"
     }
+  ],
+  "share_target": {
+    "action": "./index.html",
+    "method": "GET",
+    "params": {
+      "title": "sms_title",
+      "text": "sms",
+      "url": "sms_url"
+    }
+  },
+  "shortcuts": [
+    {
+      "name": "Quick Entry Widget",
+      "short_name": "Quick Entry",
+      "description": "Log Debit or Credit across UPI, Bank & Cash",
+      "url": "./index.html?widget=quick",
+      "icons": [{ "src": "./icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Voice Quick-Log",
+      "short_name": "Voice Log",
+      "description": "Speak a transaction to save directly",
+      "url": "./index.html?widget=voice",
+      "icons": [{ "src": "./icon-192.png", "sizes": "192x192" }]
+    }
   ]
 }
