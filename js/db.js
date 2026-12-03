@@ -42,9 +42,13 @@ export function createEmptyState() {
       theme: 'light',
       hideBalances: false,
       pinCode: '',
+      userUpiId: '',
+      userUpiName: 'reelxmoney User',
       gdriveClientId: '',
       gdriveAutoBackup: false,
-      lastBackupAt: null
+      backupFrequency: 'instant', // 'instant' | 'daily' | 'weekly' | 'monthly' | 'manual'
+      lastBackupAt: null,
+      lastLocalSaveAt: null
     }
   };
 }
@@ -148,6 +152,9 @@ function openIDB() {
 }
 
 export async function loadState() {
+  if (new URLSearchParams(location.search).get('demo') === '1') {
+    return createSampleState();
+  }
   try {
     const db = await openIDB();
     const data = await new Promise((resolve, reject) => {
@@ -169,6 +176,7 @@ export async function loadState() {
 }
 
 export async function saveState(state) {
+  if (state?.settings) state.settings.lastLocalSaveAt = new Date().toISOString();
   try {
     localStorage.setItem(LS_FALLBACK_KEY, JSON.stringify(state));
   } catch (_) {}

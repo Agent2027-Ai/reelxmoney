@@ -128,13 +128,28 @@ export async function restoreFromGoogleDrive(clientId) {
   return parsed.data || parsed;
 }
 
+const FREQ_MS = {
+  instant: 0,
+  daily: 24 * 60 * 60 * 1000,
+  weekly: 7 * 24 * 60 * 60 * 1000,
+  monthly: 30 * 24 * 60 * 60 * 1000
+};
+
 export function scheduleAutoBackup(state, onSuccess) {
-  if (!state.settings.gdriveAutoBackup || !state.settings.gdriveClientId || !gdriveAccessToken || !navigator.onLine) return;
+  const freq = state.settings.backupFrequency || (state.settings.gdriveAutoBackup ? 'instant' : 'manual');
+  if (freq === 'manual' || !state.settings.gdriveClientId || !gdriveAccessToken || !navigator.onLine) return;
+
+  const intervalMs = FREQ_MS[freq] ?? 0;
+  if (intervalMs > 0 && state.settings.lastBackupAt) {
+    const elapsed = Date.now() - new Date(state.settings.lastBackupAt).getTime();
+    if (elapsed < intervalMs) return;
+  }
+
   clearTimeout(autoBackupTimer);
   autoBackupTimer = setTimeout(async () => {
     try {
       const ts = await backupToGoogleDrive(state);
       onSuccess?.(ts);
     } catch (_) {}
-  }, 3000);
+  }, freq === 'instant' ? 1200 : 2500);
 }

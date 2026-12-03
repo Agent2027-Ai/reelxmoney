@@ -6,9 +6,10 @@ import { startVoiceCapture, parseVoiceCommand, parseBankSMS } from './voice.js';
 import { exportPDF, exportWord, exportExcel } from './export.js';
 import { startAlarm, stopAlarm, requestNotificationPermission } from './alarm.js';
 import {
-  downloadLocalBackup, parseBackupFile, backupToGoogleDrive,
+  downloadLocalBackup, parseBackupFile, connectGoogleDrive, backupToGoogleDrive,
   restoreFromGoogleDrive, isDriveConnected, scheduleAutoBackup
 } from './backup.js';
+import { renderQrSVG } from './qr.js';
 
 let state = null;
 let currentView = 'home';
@@ -22,6 +23,10 @@ let calMonth = new Date().getMonth();
 let calYear = new Date().getFullYear();
 let selectedCalDate = todayISO(0);
 let planTab = 'bills'; // 'bills' | 'receivables' | 'loans' | 'goals'
+let quickType = 'debit';
+let quickAccount = 'upi';
+let lastVoiceSaved = null;
+let activeCameraStream = null;
 let alarmCheckedToday = false;
 let deferredInstallPrompt = null;
 let pinEntry = '';
@@ -350,10 +355,48 @@ function renderHome(root) {
     </section>
 
     <div class="action-strip">
-      <button class="action-pill" id="qaExpense">− Expense</button>
-      <button class="action-pill" id="qaIncome">+ Income</button>
+      <button class="action-pill" id="qaScan">Scan &amp; Pay</button>
+      <button class="action-pill" id="qaReceive">Receive QR</button>
       <button class="action-pill" id="qaTransfer">⇄ Transfer</button>
       <button class="action-pill" id="qaSplit">÷ Split Bill</button>
+    </div>
+
+    <div class="grid-2">
+      <section class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
+          <div class="card-title">Quick Entry Widget</div>
+          <div class="seg-group">
+            <button type="button" class="seg-btn debit ${quickType === 'debit' ? 'active' : ''}" data-qtype="debit">Debit</button>
+            <button type="button" class="seg-btn credit ${quickType === 'credit' ? 'active' : ''}" data-qtype="credit">Credit</button>
+          </div>
+        </div>
+        <form id="homeQuickWidget" class="form-grid" style="gap:10px;">
+          <div class="seg-group" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
+            <button type="button" class="seg-btn ${quickAccount === 'upi' ? 'active' : ''}" data-qacc="upi">UPI</button>
+            <button type="button" class="seg-btn ${quickAccount === 'bank' ? 'active' : ''}" data-qacc="bank">Bank</button>
+            <button type="button" class="seg-btn ${quickAccount === 'cash' ? 'active' : ''}" data-qacc="cash">Cash</button>
+          </div>
+          <div class="form-row">
+            <input class="form-input" id="qwAmount" type="number" step="0.01" min="0.01" placeholder="Amount (${cur})" required>
+            <select class="form-input" id="qwCat" aria-label="Category">
+              ${state.categories.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}
+            </select>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <input class="form-input" id="qwNote" type="text" placeholder="Note (optional)" style="flex:1;">
+            <button class="btn btn-primary btn-sm" type="submit">Save</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card voice-widget-card">
+        <div class="card-title">Voice Quick-Save</div>
+        <button class="voice-big-btn" id="homeVoiceWidgetBtn" title="Tap, speak & auto-save directly">
+          <svg class="ico" style="width:28px;height:28px;" viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zm7 9a7 7 0 0 1-14 0m7 7v3m-4 0h8"/></svg>
+        </button>
+        <div class="card-sub" id="voiceWidgetStatus">Tap mic &amp; speak — e.g. "250 food upi". Saves automatically.</div>
+        ${lastVoiceSaved ? `<div style="font-size:12px;color:var(--credit);font-weight:600;">Saved ${formatMoney(lastVoiceSaved.amount, cur)} (${esc(lastVoiceSaved.category)} · ${lastVoiceSaved.account.toUpperCase()}) <button class="btn-ghost btn-sm" id="undoVoiceBtn" style="color:var(--debit);padding:2px 6px;">Undo</button></div>` : ''}
+      </section>
     </div>
 
     ${comingUp.length ? `
@@ -401,10 +444,36 @@ function renderHome(root) {
     await persist();
     render();
   });
-  $('#qaExpense').addEventListener('click', () => openTxModal({ type: 'debit' }));
-  $('#qaIncome').addEventListener('click', () => openTxModal({ type: 'credit' }));
+  $('#qaScan').addEventListener('click', () => openUpiModal('scan'));
+  $('#qaReceive').addEventListener('click', () => openUpiModal('receive'));
   $('#qaTransfer').addEventListener('click', () => openTxModal({ type: 'transfer' }));
   $('#qaSplit').addEventListener('click', () => openTxModal({ initialTab: 'split' }));
+
+  $$('[data-qtype]').forEach((b) => b.addEventListener('click', () => { quickType = b.dataset.qtype; renderHome(root); }));
+  $$('[data-qacc]').forEach((b) => b.addEventListener('click', () => { quickAccount = b.dataset.qacc; renderHome(root); }));
+  $('#homeQuickWidget').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const amt = parseFloat($('#qwAmount').value);
+    if (!amt || amt <= 0) return;
+    state.transactions.push({
+      id: uid(), date: todayISO(0), time: nowTime(), type: quickType,
+      amount: amt, category: $('#qwCat').value, account: quickAccount,
+      note: $('#qwNote').value.trim(), createdAt: Date.now()
+    });
+    await persist();
+    toast(`${quickType === 'debit' ? 'Debited' : 'Credited'} ${formatMoney(amt, cur)} (${quickAccount.toUpperCase()})`);
+    render();
+  });
+
+  $('#homeVoiceWidgetBtn').addEventListener('click', () => triggerDirectVoiceSave($('#homeVoiceWidgetBtn'), $('#voiceWidgetStatus')));
+  $('#undoVoiceBtn')?.addEventListener('click', async () => {
+    if (!lastVoiceSaved) return;
+    state.transactions = state.transactions.filter((t) => t.id !== lastVoiceSaved.id);
+    lastVoiceSaved = null;
+    await persist();
+    toast('Voice entry undone');
+    render();
+  });
   $('#goPlanBtn')?.addEventListener('click', () => setView('loans'));
   $('#goStmtBtn')?.addEventListener('click', () => setView('statement'));
 
@@ -1069,11 +1138,39 @@ async function payLoanEMI(id) {
 function renderSettings(root) {
   const s = state.settings;
   const connected = isDriveConnected();
+  const freq = s.backupFrequency || 'instant';
+  const baseUrl = location.origin.includes('localhost')
+    ? 'https://agent2027-ai.github.io/reelxmoney/'
+    : `${location.origin}${location.pathname}`;
+  const autoSmsUrl = `${baseUrl}?auto=1&sms=`;
 
   root.innerHTML = `
     <div class="grid-2">
       <section class="card">
-        <div class="card-title" style="margin-bottom:12px;">Opening Balances</div>
+        <div class="card-title" style="margin-bottom:8px;">Appearance</div>
+        <div class="card-sub" style="margin-bottom:12px;">Switch between Light and Dark theme</div>
+        <div class="seg-group" style="width:100%;display:grid;grid-template-columns:1fr 1fr;">
+          <button class="seg-btn ${s.theme !== 'dark' ? 'active' : ''}" id="setLightBtn">Light Mode</button>
+          <button class="seg-btn ${s.theme === 'dark' ? 'active' : ''}" id="setDarkBtn">Dark Mode</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title" style="margin-bottom:8px;">App PIN Lock</div>
+        <div class="card-sub" style="margin-bottom:10px;">Protect reelxmoney locally with a 4-digit PIN.</div>
+        <form id="pinForm" class="form-grid" style="gap:8px;">
+          <input class="form-input" id="pinInput" type="password" inputmode="numeric" maxlength="4" pattern="\\d{4}" placeholder="${s.pinCode ? 'Change 4-digit PIN (ON)' : 'Set 4-digit PIN (e.g. 1234)'}">
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-primary btn-sm" type="submit">${s.pinCode ? 'Update PIN' : 'Enable PIN'}</button>
+            ${s.pinCode ? '<button class="btn btn-danger btn-sm" type="button" id="disablePinBtn">Remove PIN</button>' : ''}
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-title" style="margin-bottom:10px;">Opening Balances</div>
         <form id="openingForm" class="form-grid">
           <div class="field"><label>Bank (${s.currency})</label><input class="form-input" id="obBank" type="number" step="0.01" value="${state.openingBalances.bank}"></div>
           <div class="field"><label>UPI (${s.currency})</label><input class="form-input" id="obUpi" type="number" step="0.01" value="${state.openingBalances.upi}"></div>
@@ -1083,55 +1180,58 @@ function renderSettings(root) {
       </section>
 
       <section class="card">
-        <div class="card-title" style="margin-bottom:12px;">App PIN Lock</div>
-        <div class="card-sub" style="margin-bottom:12px;">Protect reelxmoney locally with a 4-digit PIN.</div>
-        <form id="pinForm" class="form-grid">
-          <div class="field">
-            <label>${s.pinCode ? 'Change 4-Digit PIN (PIN is ON)' : 'Set 4-Digit PIN'}</label>
-            <input class="form-input" id="pinInput" type="password" inputmode="numeric" maxlength="4" pattern="\\d{4}" placeholder="e.g. 1234">
-          </div>
-          <div style="display:flex;gap:8px;">
-            <button class="btn btn-primary btn-sm" type="submit">${s.pinCode ? 'Update PIN' : 'Enable PIN'}</button>
-            ${s.pinCode ? '<button class="btn btn-danger btn-sm" type="button" id="disablePinBtn">Remove PIN</button>' : ''}
-          </div>
-        </form>
+        <div class="card-title" style="margin-bottom:8px;">Auto UPI SMS Tracking</div>
+        <div class="card-sub" style="margin-bottom:10px;">Auto-save expenses when a Bank/UPI SMS arrives using iPhone Shortcuts or Android MacroDroid.</div>
+        <div class="field" style="margin-bottom:10px;">
+          <label>Automation URL (append SMS text at the end)</label>
+          <input class="form-input" id="autoSmsUrlInput" readonly value="${esc(autoSmsUrl)}">
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <button class="btn btn-primary btn-sm" id="copyAutoUrlBtn">Copy Automation URL</button>
+          <button class="btn btn-secondary btn-sm" id="testAutoSmsBtn">Test Auto-Log</button>
+        </div>
+        <div class="card-sub" style="font-size:12px;">
+          <b>iPhone:</b> Shortcuts → Automation → Message contains "UPI" → Open URL.<br>
+          <b>Android:</b> MacroDroid → SMS Received ("debited" / "UPI") → Open Website.
+        </div>
       </section>
     </div>
 
     <section class="card">
-      <div class="card-title" style="margin-bottom:10px;">Categories</div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;">
-        ${state.categories.map((c) => `<span class="pill">${esc(c)} <button data-del-cat="${esc(c)}" style="margin-left:4px;color:var(--debit);">×</button></span>`).join('')}
-      </div>
-      <form id="addCatForm" style="display:flex;gap:8px;max-width:340px;">
-        <input class="form-input" id="newCatInput" placeholder="New category" required>
-        <button class="btn btn-secondary btn-sm" type="submit">Add</button>
-      </form>
-    </section>
-
-    <section class="card">
       <div class="card-header">
         <div>
-          <div class="card-title">Backup &amp; Google Drive Sync</div>
-          <div class="card-sub">100% offline in IndexedDB · Optional automatic Google Drive backup</div>
+          <div class="card-title">Google Drive Auto-Sync &amp; Local Backup</div>
+          <div class="card-sub">Every entry saves locally immediately · Syncs to Google Drive on your schedule</div>
         </div>
-        <span class="pill ${connected ? 'pill-credit' : ''}">${connected ? 'Drive Connected' : 'Local Only'}</span>
+        <span class="pill ${connected ? 'pill-credit' : ''}">${connected ? 'Drive Linked' : 'Local Only'}</span>
       </div>
       <div class="form-grid">
-        <div class="field">
-          <label>Google OAuth 2.0 Web Client ID</label>
-          <input class="form-input" id="gdriveClientId" placeholder="xxxx.apps.googleusercontent.com" value="${esc(s.gdriveClientId || '')}">
+        <div class="form-row">
+          <div class="field">
+            <label>Google OAuth 2.0 Web Client ID</label>
+            <input class="form-input" id="gdriveClientId" placeholder="xxxx.apps.googleusercontent.com" value="${esc(s.gdriveClientId || '')}">
+          </div>
+          <div class="field">
+            <label>Auto-Backup Schedule (WhatsApp Style)</label>
+            <select class="form-input" id="backupFreq">
+              <option value="instant" ${freq === 'instant' ? 'selected' : ''}>Instant (Every Entry)</option>
+              <option value="daily" ${freq === 'daily' ? 'selected' : ''}>Daily</option>
+              <option value="weekly" ${freq === 'weekly' ? 'selected' : ''}>Weekly</option>
+              <option value="monthly" ${freq === 'monthly' ? 'selected' : ''}>Monthly</option>
+              <option value="manual" ${freq === 'manual' ? 'selected' : ''}>Manual Only</option>
+            </select>
+          </div>
         </div>
-        <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-          <input type="checkbox" id="gdriveAuto" ${s.gdriveAutoBackup ? 'checked' : ''}>
-          Auto-backup to Google Drive after every change
-        </label>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="btn btn-primary btn-sm" id="saveDriveCfgBtn">Save Config</button>
-          <button class="btn btn-secondary btn-sm" id="driveBackupNowBtn">Backup to Drive</button>
+          <button class="btn btn-primary btn-sm" id="connectDriveBtn">${connected ? 'Reconnect Drive' : 'Link Google Drive'}</button>
+          <button class="btn btn-secondary btn-sm" id="saveDriveCfgBtn">Save Schedule</button>
+          <button class="btn btn-secondary btn-sm" id="driveBackupNowBtn">Backup Now</button>
           <button class="btn btn-secondary btn-sm" id="driveRestoreBtn">Restore from Drive</button>
         </div>
-        <div class="card-sub">Last Drive backup: ${s.lastBackupAt ? new Date(s.lastBackupAt).toLocaleString() : 'Never'}</div>
+        <div class="card-sub">
+          Local Save: <b>${s.lastLocalSaveAt ? new Date(s.lastLocalSaveAt).toLocaleString() : 'Up to date'}</b> ·
+          Google Drive: <b>${s.lastBackupAt ? new Date(s.lastBackupAt).toLocaleString() : 'Never'}</b>
+        </div>
       </div>
 
       <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">
@@ -1147,7 +1247,42 @@ function renderSettings(root) {
         <button class="btn btn-danger btn-sm" id="clearAllBtn">Reset All Data</button>
       </div>
     </section>
+
+    <section class="card">
+      <div class="card-title" style="margin-bottom:10px;">Categories</div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;">
+        ${state.categories.map((c) => `<span class="pill">${esc(c)} <button data-del-cat="${esc(c)}" style="margin-left:4px;color:var(--debit);">×</button></span>`).join('')}
+      </div>
+      <form id="addCatForm" style="display:flex;gap:8px;max-width:340px;">
+        <input class="form-input" id="newCatInput" placeholder="New category" required>
+        <button class="btn btn-secondary btn-sm" type="submit">Add</button>
+      </form>
+    </section>
   `;
+
+  $('#setLightBtn').addEventListener('click', async () => { state.settings.theme = 'light'; applyTheme(); await persist(); renderSettings(root); });
+  $('#setDarkBtn').addEventListener('click', async () => { state.settings.theme = 'dark'; applyTheme(); await persist(); renderSettings(root); });
+
+  $('#copyAutoUrlBtn').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(autoSmsUrl); toast('Automation URL copied'); }
+    catch (_) { $('#autoSmsUrlInput').select(); toast('Select and copy URL'); }
+  });
+  $('#testAutoSmsBtn').addEventListener('click', async () => {
+    const sample = 'Rs.180.00 debited from A/c XX4321 via UPI to CHAI POINT';
+    await autoLogFromSmsText(sample, true);
+  });
+
+  $('#connectDriveBtn').addEventListener('click', async () => {
+    state.settings.gdriveClientId = $('#gdriveClientId').value.trim();
+    state.settings.backupFrequency = $('#backupFreq').value;
+    state.settings.gdriveAutoBackup = state.settings.backupFrequency !== 'manual';
+    await persist();
+    try {
+      await connectGoogleDrive(state.settings.gdriveClientId);
+      toast('Google Drive linked!');
+      renderSettings(root);
+    } catch (err) { toast(err.message); }
+  });
 
   $('#openingForm').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -1196,9 +1331,10 @@ function renderSettings(root) {
 
   $('#saveDriveCfgBtn').addEventListener('click', async () => {
     state.settings.gdriveClientId = $('#gdriveClientId').value.trim();
-    state.settings.gdriveAutoBackup = $('#gdriveAuto').checked;
+    state.settings.backupFrequency = $('#backupFreq').value;
+    state.settings.gdriveAutoBackup = state.settings.backupFrequency !== 'manual';
     await persist();
-    toast('Drive settings saved');
+    toast(`Backup schedule saved (${state.settings.backupFrequency})`);
   });
 
   $('#driveBackupNowBtn').addEventListener('click', async () => {
@@ -1245,12 +1381,268 @@ function renderSettings(root) {
 }
 
 /* ==================== UNIFIED ADD / EDIT / SMS / SPLIT MODAL ==================== */
+function stopCamera() {
+  if (activeCameraStream) {
+    activeCameraStream.getTracks().forEach((t) => t.stop());
+    activeCameraStream = null;
+  }
+}
+
 function openModal(html) {
+  stopCamera();
   $('#modalBox').innerHTML = html;
   $('#modalBackdrop').classList.remove('hidden');
   $('#closeModalBtn')?.addEventListener('click', closeModal);
 }
-function closeModal() { $('#modalBackdrop').classList.add('hidden'); }
+function closeModal() {
+  stopCamera();
+  $('#modalBackdrop').classList.add('hidden');
+}
+
+/* ==================== DIRECT VOICE AUTO-SAVE & AUTO SMS LOGGER ==================== */
+function triggerDirectVoiceSave(btn, statusEl) {
+  startVoiceCapture({
+    onStart: () => {
+      btn?.classList.add('listening');
+      if (statusEl) statusEl.textContent = 'Listening... speak amount, category & mode';
+    },
+    onResult: async (transcript) => {
+      const parsed = parseVoiceCommand(transcript, state.categories);
+      const amt = parseFloat(parsed.amount);
+      if (!amt || amt <= 0) {
+        toast(`Heard "${transcript}" — couldn't find amount, opening form`);
+        return openTxModal({ ...parsed, fromVoice: true });
+      }
+      const entry = {
+        id: uid(),
+        date: todayISO(0),
+        time: nowTime(),
+        type: parsed.type,
+        amount: amt,
+        category: parsed.category,
+        account: parsed.account,
+        toAccount: parsed.type === 'transfer' ? parsed.toAccount : undefined,
+        note: parsed.note,
+        createdAt: Date.now()
+      };
+      state.transactions.push(entry);
+      lastVoiceSaved = entry;
+      await persist();
+      toast(`Voice saved: ${formatMoney(amt, state.settings.currency)} (${parsed.category} · ${parsed.account.toUpperCase()})`);
+      render();
+    },
+    onError: (err) => {
+      toast(err);
+      if (statusEl) statusEl.textContent = err;
+    },
+    onEnd: () => btn?.classList.remove('listening')
+  });
+}
+
+async function autoLogFromSmsText(smsText, autoSave = false) {
+  const parsed = parseBankSMS(smsText, state.categories);
+  const amt = parseFloat(parsed.amount);
+  if (autoSave && amt > 0) {
+    state.transactions.push({
+      id: uid(),
+      date: parsed.date || todayISO(0),
+      time: nowTime(),
+      type: parsed.type,
+      amount: amt,
+      category: parsed.category,
+      account: parsed.account,
+      toAccount: parsed.type === 'transfer' ? parsed.toAccount : undefined,
+      note: parsed.note,
+      createdAt: Date.now()
+    });
+    await persist();
+    toast(`Auto-logged ${formatMoney(amt, state.settings.currency)} (${parsed.category} · ${parsed.account.toUpperCase()})`);
+    render();
+  } else {
+    openTxModal({ ...parsed, fromSms: true });
+  }
+}
+
+/* ==================== UPI SCAN & PAY + RECEIVE QR MODAL ==================== */
+function openUpiModal(initialTab = 'scan') {
+  let tab = initialTab;
+  let scannedPa = '';
+  let scannedPn = '';
+  let scannedAm = '';
+
+  const parseUpiUri = (raw) => {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === 'upi:') {
+        scannedPa = u.searchParams.get('pa') || '';
+        scannedPn = u.searchParams.get('pn') || '';
+        scannedAm = u.searchParams.get('am') || '';
+        return true;
+      }
+    } catch (_) {}
+    if (raw.includes('@')) {
+      scannedPa = raw.trim();
+      return true;
+    }
+    return false;
+  };
+
+  const renderUpiBody = () => {
+    const cur = state.settings.currency;
+    const myUpi = state.settings.userUpiId || '';
+    const myName = state.settings.userUpiName || 'reelxmoney User';
+
+    let body = '';
+    if (tab === 'scan') {
+      body = `
+        <div class="form-grid">
+          <div id="scannerWrap" style="display:flex;flex-direction:column;gap:8px;align-items:center;">
+            <video id="upiVideo" class="scanner-video hidden" playsinline muted></video>
+            <button type="button" class="btn btn-secondary btn-sm" id="startScanBtn" style="width:100%;">Open Camera QR Scanner</button>
+            <div class="card-sub" id="scanStatus">Scan any GPay / PhonePe / Paytm QR or enter UPI ID below</div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>Payee UPI ID</label><input class="form-input" id="upPa" placeholder="merchant@upi" value="${esc(scannedPa)}"></div>
+            <div class="field"><label>Payee Name</label><input class="form-input" id="upPn" placeholder="Shop / Friend" value="${esc(scannedPn)}"></div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>Amount (${cur})</label><input class="form-input" id="upAmt" type="number" step="0.01" min="1" placeholder="0" value="${esc(scannedAm)}"></div>
+            <div class="field"><label>Category</label><select class="form-input" id="upCat">${state.categories.map((c) => `<option>${esc(c)}</option>`).join('')}</select></div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary" style="flex:1;" id="launchUpiPayBtn">Pay via UPI App</button>
+            <button type="button" class="btn btn-success" style="flex:1;" id="logUpiPaidBtn">Log as Paid</button>
+          </div>
+        </div>`;
+    } else {
+      const recAmt = scannedAm;
+      const upiLink = myUpi
+        ? `upi://pay?pa=${encodeURIComponent(myUpi)}&pn=${encodeURIComponent(myName)}&cu=INR${recAmt ? `&am=${encodeURIComponent(recAmt)}` : ''}`
+        : '';
+      body = `
+        <div class="form-grid">
+          <div class="form-row">
+            <div class="field"><label>Your UPI ID</label><input class="form-input" id="myUpiId" placeholder="yourname@okaxis" value="${esc(myUpi)}"></div>
+            <div class="field"><label>Your Name</label><input class="form-input" id="myUpiName" placeholder="Your Name" value="${esc(myName)}"></div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>Request Amount (optional)</label><input class="form-input" id="recQrAmt" type="number" step="0.01" min="0" placeholder="Any amount" value="${esc(recAmt)}"></div>
+            <div class="field" style="justify-content:flex-end;"><button type="button" class="btn btn-secondary" id="genQrBtn">Generate QR</button></div>
+          </div>
+          <div class="qr-box">
+            ${upiLink ? renderQrSVG(upiLink, 210) : '<div class="card-sub">Enter your UPI ID and tap Generate QR</div>'}
+            ${myUpi ? `<div style="font-size:13px;font-weight:700;">${esc(myUpi)}</div>` : ''}
+            ${myUpi ? `<div class="card-sub">Scan with GPay, PhonePe, or Paytm to pay you</div>` : ''}
+          </div>
+          ${myUpi ? `<button type="button" class="btn btn-success" id="logUpiRecBtn">+ Log Received to UPI Balance</button>` : ''}
+        </div>`;
+    }
+
+    openModal(`
+      <div class="modal-head">
+        <div class="card-title">UPI Pay &amp; Receive</div>
+        <button class="btn-icon" id="closeModalBtn">✕</button>
+      </div>
+      <div class="tabs" style="margin-bottom:14px;width:100%;display:grid;grid-template-columns:1fr 1fr;">
+        <button class="tab-btn ${tab === 'scan' ? 'active' : ''}" data-utab="scan">Scan &amp; Pay</button>
+        <button class="tab-btn ${tab === 'receive' ? 'active' : ''}" data-utab="receive">Receive QR</button>
+      </div>
+      ${body}
+    `);
+
+    $$('[data-utab]').forEach((b) => b.addEventListener('click', () => { tab = b.dataset.utab; renderUpiBody(); }));
+
+    if (tab === 'scan') {
+      $('#startScanBtn').addEventListener('click', async () => {
+        const video = $('#upiVideo');
+        const status = $('#scanStatus');
+        if (!navigator.mediaDevices?.getUserMedia) {
+          status.textContent = 'Camera not available here — enter UPI ID manually below.';
+          return;
+        }
+        try {
+          activeCameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+          video.srcObject = activeCameraStream;
+          video.classList.remove('hidden');
+          await video.play();
+          if ('BarcodeDetector' in window) {
+            const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+            status.textContent = 'Point camera at a UPI QR code...';
+            const tick = async () => {
+              if (!activeCameraStream) return;
+              try {
+                const codes = await detector.detect(video);
+                if (codes.length && parseUpiUri(codes[0].rawValue)) {
+                  stopCamera();
+                  toast(`Scanned ${scannedPn || scannedPa}`);
+                  renderUpiBody();
+                  return;
+                }
+              } catch (_) {}
+              requestAnimationFrame(tick);
+            };
+            tick();
+          } else {
+            status.textContent = 'Camera open (auto QR decode requires Chrome on Android) — or type UPI ID below.';
+          }
+        } catch (err) {
+          status.textContent = 'Camera permission denied — enter UPI ID manually below.';
+        }
+      });
+
+      $('#launchUpiPayBtn').addEventListener('click', () => {
+        const pa = $('#upPa').value.trim();
+        const pn = $('#upPn').value.trim() || 'Merchant';
+        const am = $('#upAmt').value.trim();
+        if (!pa) return toast('Enter or scan a UPI ID first');
+        const url = `upi://pay?pa=${encodeURIComponent(pa)}&pn=${encodeURIComponent(pn)}&cu=INR${am ? `&am=${encodeURIComponent(am)}` : ''}`;
+        window.location.href = url;
+        toast('Opening UPI app — tap "Log as Paid" after payment');
+      });
+
+      $('#logUpiPaidBtn').addEventListener('click', async () => {
+        const amt = parseFloat($('#upAmt').value);
+        if (!amt || amt <= 0) return toast('Enter payment amount');
+        const pn = $('#upPn').value.trim() || $('#upPa').value.trim() || 'UPI Payment';
+        state.transactions.push({
+          id: uid(), date: todayISO(0), time: nowTime(), type: 'debit',
+          amount: amt, category: $('#upCat').value, account: 'upi',
+          note: `UPI Pay: ${pn}`, createdAt: Date.now()
+        });
+        await persist();
+        closeModal();
+        toast(`Logged UPI payment ${formatMoney(amt, cur)}`);
+        render();
+      });
+    } else {
+      $('#genQrBtn').addEventListener('click', async () => {
+        const upi = $('#myUpiId').value.trim();
+        const nm = $('#myUpiName').value.trim() || 'reelxmoney User';
+        scannedAm = $('#recQrAmt').value.trim();
+        if (!upi || !upi.includes('@')) return toast('Enter a valid UPI ID (e.g. name@upi)');
+        state.settings.userUpiId = upi;
+        state.settings.userUpiName = nm;
+        await persist();
+        renderUpiBody();
+      });
+
+      $('#logUpiRecBtn')?.addEventListener('click', async () => {
+        const amt = parseFloat($('#recQrAmt').value) || parseFloat(prompt('Amount received (₹):') || '0');
+        if (!amt || amt <= 0) return;
+        state.transactions.push({
+          id: uid(), date: todayISO(0), time: nowTime(), type: 'credit',
+          amount: amt, category: 'Other', account: 'upi',
+          note: 'Received via UPI QR', createdAt: Date.now()
+        });
+        await persist();
+        closeModal();
+        toast(`Credited ${formatMoney(amt, cur)} to UPI`);
+        render();
+      });
+    }
+  };
+  renderUpiBody();
+}
 
 function openTxModal(prefill = {}) {
   const isEdit = Boolean(prefill.id);
@@ -1692,9 +2084,23 @@ async function init() {
     $('#installPwaBtn').classList.add('hidden');
   });
 
-  if (new URLSearchParams(location.search).get('widget') === '1') {
+  const qs = new URLSearchParams(location.search);
+  const wMode = qs.get('widget');
+  if (wMode === '1' || wMode === 'quick' || wMode === 'voice') {
     document.body.classList.add('widget-mode');
   }
+  const initView = qs.get('view');
+  if (initView && VIEW_TITLES[initView]) {
+    currentView = initView;
+    $('#viewTitle').textContent = VIEW_TITLES[initView];
+    $$('[data-view]').forEach((btn) => btn.classList.toggle('active', btn.dataset.view === initView));
+  }
+  const initPlan = qs.get('plan');
+  if (initPlan) planTab = initPlan;
+
+  // Auto UPI SMS Tracking (?sms=...&auto=1) & Android Share Target
+  const incomingSms = qs.get('sms') || qs.get('sms_title');
+  const autoSaveSms = qs.get('auto') === '1';
 
   $$('#pinPad button').forEach((b) => b.addEventListener('click', () => handlePinTap(b.dataset.pin)));
   $('#lockNowBtn')?.addEventListener('click', showPinLock);
@@ -1730,6 +2136,17 @@ async function init() {
   });
 
   render();
+  if (incomingSms) {
+    await autoLogFromSmsText(incomingSms, autoSaveSms);
+    history.replaceState({}, '', location.pathname);
+  }
+  if (wMode === 'voice') {
+    setTimeout(() => $('#homeVoiceWidgetBtn')?.click(), 300);
+  }
+  const initModal = qs.get('modal');
+  if (initModal === 'split' || initModal === 'sms' || initModal === 'manual') {
+    openTxModal({ initialTab: initModal });
+  }
   checkDueAlarms();
 }
 
