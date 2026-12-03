@@ -380,7 +380,7 @@ public class VoiceCaptureActivity extends Activity {
                         Toast.LENGTH_LONG
                     ).show();
                 } else {
-                    Toast.makeText(this, "Heard: \"" + spoken + "\" — no amount detected", Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, "Heard: " + spoken + " - no amount detected", Toast.LENGTH_LONG).show();
                 }
             }
         }
