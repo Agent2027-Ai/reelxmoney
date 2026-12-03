@@ -51,7 +51,7 @@ export function exportExcel(rows, meta) {
     const xfer = r.type === 'transfer' ? Number(r.amount).toFixed(2) : '';
     return `
       <Row>
-        <Cell><Data ss:Type="String">${escHtml(r.date)}</Data></Cell>
+        <Cell><Data ss:Type="String">${escHtml(r.date + (r.time ? ' ' + r.time : ''))}</Data></Cell>
         <Cell><Data ss:Type="String">${escHtml(r.category)}</Data></Cell>
         <Cell><Data ss:Type="String">${escHtml(r.note || '-')}</Data></Cell>
         <Cell><Data ss:Type="String">${escHtml(mode)}</Data></Cell>
@@ -112,7 +112,7 @@ export function exportWord(rows, meta) {
   const trs = rows.map((r) => {
     const mode = r.type === 'transfer' ? `${r.account.toUpperCase()} &rarr; ${r.toAccount.toUpperCase()}` : r.account.toUpperCase();
     return `<tr>
-      <td>${escHtml(r.date)}</td>
+      <td>${escHtml(r.date)}${r.time ? `<br><span style="color:#666;font-size:10px;">${escHtml(r.time)}</span>` : ''}</td>
       <td><b>${escHtml(r.category)}</b><br><span style="color:#555;font-size:11px;">${escHtml(r.note || '')}</span></td>
       <td>${mode}</td>
       <td style="text-align:right;color:#b91c1c;">${r.type === 'debit' ? escHtml(cur + Number(r.amount).toLocaleString('en-IN')) : ''}</td>
@@ -196,7 +196,7 @@ export function exportPDF(rows, meta) {
       const bal = `Rs.${Number(r.runningBalance || 0).toLocaleString('en-IN')}`;
 
       cmds.push('0.12 0.16 0.23 rg');
-      cmds.push(`BT /F1 8 Tf ${margin + 4} ${y} Td (${escPdf(r.date)}) Tj ET`);
+      cmds.push(`BT /F1 7.5 Tf ${margin + 4} ${y} Td (${escPdf(r.date + (r.time ? ' ' + r.time : ''))}) Tj ET`);
       cmds.push(`BT /F1 8 Tf ${margin + 68} ${y} Td (${escPdf(desc)}) Tj ET`);
       cmds.push(`BT /F1 8 Tf ${margin + 275} ${y} Td (${escPdf(mode)}) Tj ET`);
       cmds.push('0.75 0.15 0.15 rg');

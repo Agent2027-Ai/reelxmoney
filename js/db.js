@@ -30,6 +30,7 @@ export function nowTime() {
 export function createEmptyState() {
   return {
     openingBalances: { bank: 0, upi: 0, cash: 0 },
+    bankAccounts: [],
     categories: [...DEFAULT_CATEGORIES],
     budgets: {},
     transactions: [],
@@ -44,8 +45,9 @@ export function createEmptyState() {
       pinCode: '',
       userUpiId: '',
       userUpiName: 'reelxmoney User',
-      gdriveClientId: '',
-      gdriveAutoBackup: false,
+      userEmail: '',
+      emailVerified: false,
+      msgPermissionGranted: false,
       backupFrequency: 'instant', // 'instant' | 'daily' | 'weekly' | 'monthly' | 'manual'
       lastBackupAt: null,
       lastLocalSaveAt: null
@@ -55,7 +57,11 @@ export function createEmptyState() {
 
 export function createSampleState() {
   return {
-    openingBalances: { bank: 28500, upi: 4200, cash: 3500 },
+    openingBalances: { bank: 0, upi: 4200, cash: 3500 },
+    bankAccounts: [
+      { id: 'bank_hdfc', name: 'HDFC Bank', upiId: 'yourname@okhdfcbank', last4: '1234', openingBalance: 32000 },
+      { id: 'bank_sbi', name: 'SBI Bank', upiId: 'yourname@oksbi', last4: '5678', openingBalance: 20000 }
+    ],
     categories: [...DEFAULT_CATEGORIES],
     budgets: { Food: 5000, Travel: 3000, Rent: 12000, Bills: 2500 },
     goals: [
@@ -195,6 +201,7 @@ export function normalizeState(data) {
   const base = createEmptyState();
   return {
     openingBalances: { ...base.openingBalances, ...(data.openingBalances || {}) },
+    bankAccounts: Array.isArray(data.bankAccounts) ? data.bankAccounts : [],
     categories: Array.isArray(data.categories) && data.categories.length ? data.categories : [...DEFAULT_CATEGORIES],
     budgets: { ...(data.budgets || {}) },
     transactions: Array.isArray(data.transactions) ? data.transactions : [],
@@ -207,23 +214,35 @@ export function normalizeState(data) {
 }
 
 export function computeBalances(state) {
+  const bankMap = {};
+  for (const b of (state.bankAccounts || [])) {
+    bankMap[b.id] = Number(b.openingBalance) || 0;
+  }
+
   const bal = {
     bank: Number(state.openingBalances.bank) || 0,
     upi: Number(state.openingBalances.upi) || 0,
-    cash: Number(state.openingBalances.cash) || 0
+    cash: Number(state.openingBalances.cash) || 0,
+    banks: bankMap
   };
+
   for (const tx of state.transactions) {
     const amt = Number(tx.amount) || 0;
-    if (tx.type === 'debit') {
-      if (bal[tx.account] !== undefined) bal[tx.account] -= amt;
-    } else if (tx.type === 'credit') {
-      if (bal[tx.account] !== undefined) bal[tx.account] += amt;
-    } else if (tx.type === 'transfer') {
-      if (bal[tx.account] !== undefined) bal[tx.account] -= amt;
-      if (bal[tx.toAccount] !== undefined) bal[tx.toAccount] += amt;
+    const delta = tx.type === 'credit' ? amt : tx.type === 'debit' ? -amt : 0;
+    if (delta === 0) continue;
+
+    if (bankMap[tx.account] !== undefined) {
+      bankMap[tx.account] += delta;
+    } else if (tx.account === 'bank' && state.bankAccounts?.length) {
+      bankMap[state.bankAccounts[0].id] += delta;
+    } else if (bal[tx.account] !== undefined) {
+      bal[tx.account] += delta;
     }
   }
-  bal.total = bal.bank + bal.upi + bal.cash;
+
+  const banksSum = Object.values(bankMap).reduce((s, v) => s + v, 0);
+  bal.bankTotal = banksSum + bal.bank;
+  bal.total = bal.bankTotal + bal.upi + bal.cash;
   return bal;
 }
 

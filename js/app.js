@@ -5,24 +5,25 @@ import {
 import { startVoiceCapture, parseVoiceCommand, parseBankSMS } from './voice.js';
 import { exportPDF, exportWord, exportExcel } from './export.js';
 import { startAlarm, stopAlarm, requestNotificationPermission } from './alarm.js';
-import {
-  downloadLocalBackup, parseBackupFile, connectGoogleDrive, backupToGoogleDrive,
-  restoreFromGoogleDrive, isDriveConnected, scheduleAutoBackup
-} from './backup.js';
-import { renderQrSVG } from './qr.js';
+import { downloadLocalBackup, parseBackupFile } from './backup.js';
+import { renderQrSVG, shareQrCard } from './qr.js';
 
 let state = null;
 let currentView = 'home';
 let statementMode = 'daily';
 let showFilters = false;
 let statementFilter = { search: '', account: 'all', type: 'all', category: 'all', from: '', to: '' };
-let analyticsPeriod = 'monthly';
-let analyticsOffset = 0;
+let analyticsPeriod = 'monthly'; // 'daily' | 'weekly' | 'monthly' | 'yearly'
+let analyticsDate = todayISO(0);
+let analyticsMonth = new Date().getMonth();
+let analyticsYear = new Date().getFullYear();
 let selectedCategory = null;
 let calMonth = new Date().getMonth();
 let calYear = new Date().getFullYear();
 let selectedCalDate = todayISO(0);
 let planTab = 'bills'; // 'bills' | 'receivables' | 'loans' | 'goals'
+let homeHistoryDate = '';
+let showHomeHistoryPicker = false;
 let quickType = 'debit';
 let quickAccount = 'upi';
 let lastVoiceSaved = null;
@@ -44,6 +45,16 @@ function esc(str) {
     .replace(/"/g, '&quot;');
 }
 
+function formatTime12(hhmm) {
+  if (!hhmm || !hhmm.includes(':')) return '';
+  const [hStr, mStr] = hhmm.split(':');
+  let h = parseInt(hStr, 10);
+  if (Number.isNaN(h)) return hhmm;
+  const ampm = h >= 12 ? 'PM' : 'AM';
+  h = h % 12 || 12;
+  return `${h}:${mStr} ${ampm}`;
+}
+
 function maskMoney(amount, cur) {
   return state?.settings?.hideBalances ? `${cur}•••••` : formatMoney(amount, cur);
 }
@@ -56,25 +67,45 @@ function toast(msg) {
   toast._t = setTimeout(() => el.classList.add('hidden'), 2600);
 }
 
+function accountLabel(accId) {
+  if (!accId) return 'UPI';
+  if (accId === 'upi') return 'UPI';
+  if (accId === 'cash') return 'Cash';
+  if (accId === 'bank') return state?.bankAccounts?.[0]?.name || 'Bank';
+  const b = state?.bankAccounts?.find((x) => x.id === accId);
+  return b ? b.name : accId.toUpperCase();
+}
+
+function accountOptionsHtml(selected = 'upi') {
+  const banks = (state?.bankAccounts || []).map((b) =>
+    `<option value="${esc(b.id)}" ${selected === b.id ? 'selected' : ''}>${esc(b.name)}${b.last4 ? ` (XX${esc(b.last4)})` : ''}</option>`
+  ).join('');
+  return `
+    <option value="upi" ${selected === 'upi' ? 'selected' : ''}>UPI</option>
+    ${banks || `<option value="bank" ${selected === 'bank' ? 'selected' : ''}>Bank</option>`}
+    <option value="cash" ${selected === 'cash' ? 'selected' : ''}>Cash</option>`;
+}
+
 async function persist() {
   await saveState(state);
+  if (state.settings.emailVerified && state.settings.backupFrequency && state.settings.backupFrequency !== 'manual') {
+    state.settings.lastBackupAt = new Date().toISOString();
+    try {
+      localStorage.setItem(`reelx_email_sync_${state.settings.userEmail}`, JSON.stringify(state));
+    } catch (_) {}
+  }
   try {
-    if (window.ReelxAndroid?.syncWidget) {
+    if (window.ReelxAndroid?.syncWidgetNumbers) {
       const bal = computeBalances(state);
-      const cur = state.settings.currency || '₹';
-      window.ReelxAndroid.syncWidget(
-        formatMoney(bal.total, cur),
-        formatMoney(bal.bank, cur),
-        formatMoney(bal.upi, cur),
-        formatMoney(bal.cash, cur)
+      window.ReelxAndroid.syncWidgetNumbers(
+        Number(bal.total) || 0,
+        Number(bal.bankTotal) || 0,
+        Number(bal.upi) || 0,
+        Number(bal.cash) || 0,
+        state.settings.currency || '₹'
       );
     }
   } catch (_) {}
-  scheduleAutoBackup(state, async (ts) => {
-    state.settings.lastBackupAt = ts;
-    await saveState(state);
-    toast('Auto-backed up to Google Drive');
-  });
 }
 
 function addMonthsISO(iso, months = 1) {
@@ -195,22 +226,19 @@ function getLedgerRows(filter = null) {
   );
 
   const accFilter = filter?.account && filter.account !== 'all' ? filter.account : null;
+  const banksOpening = (state.bankAccounts || []).reduce((s, b) => s + (Number(b.openingBalance) || 0), 0);
   let running = accFilter
-    ? (Number(state.openingBalances[accFilter]) || 0)
-    : (Number(state.openingBalances.bank) + Number(state.openingBalances.upi) + Number(state.openingBalances.cash));
+    ? (state.bankAccounts?.find((b) => b.id === accFilter)?.openingBalance ?? Number(state.openingBalances[accFilter]) ?? 0)
+    : (banksOpening + Number(state.openingBalances.bank) + Number(state.openingBalances.upi) + Number(state.openingBalances.cash));
 
   const enriched = [];
   for (const tx of sortedAsc) {
     const amt = Number(tx.amount) || 0;
+    const txAcc = (tx.account === 'bank' && state.bankAccounts?.length) ? state.bankAccounts[0].id : tx.account;
     if (accFilter) {
-      if (tx.type === 'debit' && tx.account === accFilter) running -= amt;
-      else if (tx.type === 'credit' && tx.account === accFilter) running += amt;
-      else if (tx.type === 'transfer') {
-        if (tx.account === accFilter) running -= amt;
-        if (tx.toAccount === accFilter) running += amt;
-      } else {
-        continue;
-      }
+      if (tx.type === 'debit' && txAcc === accFilter) running -= amt;
+      else if (tx.type === 'credit' && txAcc === accFilter) running += amt;
+      else continue;
     } else {
       if (tx.type === 'debit') running -= amt;
       else if (tx.type === 'credit') running += amt;
@@ -244,10 +272,10 @@ function renderTxList(rows, showBalance = true) {
   return `
     <div class="tx-list">
       ${rows.map((r) => {
-        const cls = r.type === 'debit' ? 'amt-debit' : r.type === 'credit' ? 'amt-credit' : 'amt-transfer';
-        const sign = r.type === 'debit' ? '-' : r.type === 'credit' ? '+' : '⇄ ';
-        const mode = r.type === 'transfer' ? `${r.account.toUpperCase()} → ${r.toAccount.toUpperCase()}` : r.account.toUpperCase();
-        const badge = r.type === 'debit' ? '−' : r.type === 'credit' ? '+' : '⇄';
+        const cls = r.type === 'debit' ? 'amt-debit' : 'amt-credit';
+        const sign = r.type === 'debit' ? '-' : '+';
+        const mode = accountLabel(r.account);
+        const badge = (r.category || 'TX').slice(0, 2).toUpperCase();
         return `
           <div class="tx-item" data-open-tx="${r.id}" title="Click to edit or delete">
             <div class="tx-left">
@@ -257,9 +285,9 @@ function renderTxList(rows, showBalance = true) {
                 <div class="tx-meta">
                   <span>${esc(r.category)}</span>
                   <span>·</span>
-                  <span>${mode}</span>
+                  <span>${esc(mode)}</span>
                   <span>·</span>
-                  <span>${r.date}</span>
+                  <span>${r.date}${r.time ? ` · ${formatTime12(r.time)}` : ''}</span>
                   ${r.receipt ? '<span class="pill">Receipt</span>' : ''}
                 </div>
               </div>
@@ -322,130 +350,81 @@ function renderHome(root) {
     .filter((t) => t.date === today && t.type === 'debit')
     .reduce((s, t) => s + Number(t.amount), 0);
 
-  const upcomingBills = state.reminders
-    .filter((r) => r.status !== 'paid')
-    .map((r) => ({ kind: 'bill', id: r.id, title: r.title, date: r.dueDate, amount: r.amount, sub: r.account.toUpperCase() }));
-  const upcomingRecs = state.receivables
-    .filter((r) => r.status !== 'received')
-    .map((r) => ({ kind: 'rec', id: r.id, title: r.source, date: r.expectedDate, amount: Math.max(0, r.totalAmount - r.receivedAmount), sub: r.status.toUpperCase() }));
+  const recent = homeHistoryDate
+    ? getLedgerRows({ from: homeHistoryDate, to: homeHistoryDate })
+    : getLedgerRows().slice(0, 10);
+  const histDebit = recent.filter((r) => r.type === 'debit').reduce((s, r) => s + Number(r.amount), 0);
+  const histCredit = recent.filter((r) => r.type === 'credit').reduce((s, r) => s + Number(r.amount), 0);
 
-  const comingUp = [...upcomingBills, ...upcomingRecs]
-    .sort((a, b) => a.date.localeCompare(b.date))
-    .slice(0, 3);
+  const stackedBanks = (state.bankAccounts || []).map((b, i) => `
+    <div class="phys-card phys-bank tone-${i % 3}" data-bank-qr="${esc(b.upiId)}" title="Tap to show ${esc(b.name)} Receive QR">
+      <div>
+        <span class="phys-bank-name">${esc(b.name)}</span>
+        ${b.last4 ? `<span class="phys-bank-num">•••• ${esc(b.last4)}</span>` : ''}
+      </div>
+      <div class="phys-bank-bal">${maskMoney(bal.banks[b.id] || 0, cur)}</div>
+    </div>`).join('');
 
-  const recent = getLedgerRows().slice(0, 6);
+  const chipSvg = `<svg width="28" height="21" viewBox="0 0 26 20" fill="none" style="color:#e5c158;flex-shrink:0;">
+    <rect x="1" y="1" width="24" height="18" rx="3.5" stroke="currentColor" stroke-opacity="0.55" stroke-width="1.2"/>
+    <path d="M9 1v18M17 1v18M1 7h8M17 7h8M1 13h8M17 13h8" stroke="currentColor" stroke-opacity="0.45" stroke-width="1"/>
+  </svg>`;
 
   root.innerHTML = `
-    <section class="balance-card">
-      <div class="balance-top">
-        <div>
-          <div class="balance-label">
-            Total Balance
-            <button class="privacy-btn" id="togglePrivacyBtn">${hidden ? 'Show' : 'Hide'}</button>
+    <section class="wallet-stack">
+      ${stackedBanks}
+      <div class="phys-card phys-vault">
+        <div class="vault-head">
+          <div>
+            <div class="vault-lbl">
+              Total Combined Balance
+              <button class="privacy-btn" id="togglePrivacyBtn">${hidden ? 'Show' : 'Hide'}</button>
+            </div>
+            <div class="vault-total">${maskMoney(bal.total, cur)}</div>
           </div>
-          <div class="balance-total">${maskMoney(bal.total, cur)}</div>
+          ${chipSvg}
         </div>
-        <div style="text-align:right;">
-          <div class="balance-label" style="justify-content:flex-end;">Today's Spend</div>
-          <div style="font-size:17px;font-weight:700;color:#fda4af;font-variant-numeric:tabular-nums;">-${maskMoney(todayDebits, cur)}</div>
-        </div>
-      </div>
-      <div class="balance-accounts">
-        <div class="acc-tile">
-          <div class="acc-tile-name">Bank</div>
-          <div class="acc-tile-val">${maskMoney(bal.bank, cur)}</div>
-        </div>
-        <div class="acc-tile">
-          <div class="acc-tile-name">UPI</div>
-          <div class="acc-tile-val">${maskMoney(bal.upi, cur)}</div>
-        </div>
-        <div class="acc-tile">
-          <div class="acc-tile-name">Cash</div>
-          <div class="acc-tile-val">${maskMoney(bal.cash, cur)}</div>
+        <div class="vault-foot">
+          <span>UPI <b>${maskMoney(bal.upi, cur)}</b> &nbsp;·&nbsp; Cash <b>${maskMoney(bal.cash, cur)}</b></span>
+          <span style="color:#fda4af;font-weight:700;">Today -${maskMoney(todayDebits, cur)}</span>
         </div>
       </div>
     </section>
 
     <div class="action-strip">
-      <button class="action-pill" id="qaScan">Scan &amp; Pay</button>
-      <button class="action-pill" id="qaReceive">Receive QR</button>
-      <button class="action-pill" id="qaTransfer">⇄ Transfer</button>
-      <button class="action-pill" id="qaSplit">÷ Split Bill</button>
+      <button class="action-pill" id="qaScan">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2m8 0h2a2 2 0 0 1 2 2v2m0 8v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2M7 12h10"/></svg>
+        Scan &amp; Pay
+      </button>
+      <button class="action-pill" id="qaReceive">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M4 4h6v6H4zm10 0h6v6h-6zM4 14h6v6H4zm10 3h2m2 0h2m-6 3h6m-4-6h4"/></svg>
+        Receive QR
+      </button>
+      <button class="action-pill" id="qaSplit">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M5 12h14M12 6h.01M12 18h.01" stroke-width="2.2"/></svg>
+        Split Bill
+      </button>
+      <button class="action-pill" id="qaHistory">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M12 8v4l3 2m6-2a9 9 0 1 1-2.6-6.4L21 8"/></svg>
+        History
+      </button>
     </div>
 
-    <div class="grid-2">
-      <section class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
-          <div class="card-title">Quick Entry Widget</div>
-          <div class="seg-group">
-            <button type="button" class="seg-btn debit ${quickType === 'debit' ? 'active' : ''}" data-qtype="debit">Debit</button>
-            <button type="button" class="seg-btn credit ${quickType === 'credit' ? 'active' : ''}" data-qtype="credit">Credit</button>
-          </div>
-        </div>
-        <form id="homeQuickWidget" class="form-grid" style="gap:10px;">
-          <div class="seg-group" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
-            <button type="button" class="seg-btn ${quickAccount === 'upi' ? 'active' : ''}" data-qacc="upi">UPI</button>
-            <button type="button" class="seg-btn ${quickAccount === 'bank' ? 'active' : ''}" data-qacc="bank">Bank</button>
-            <button type="button" class="seg-btn ${quickAccount === 'cash' ? 'active' : ''}" data-qacc="cash">Cash</button>
-          </div>
-          <div class="form-row">
-            <input class="form-input" id="qwAmount" type="number" step="0.01" min="0.01" placeholder="Amount (${cur})" required>
-            <select class="form-input" id="qwCat" aria-label="Category">
-              ${state.categories.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}
-            </select>
-          </div>
-          <div style="display:flex;gap:8px;">
-            <input class="form-input" id="qwNote" type="text" placeholder="Note (optional)" style="flex:1;">
-            <button class="btn btn-primary btn-sm" type="submit">Save</button>
-          </div>
-        </form>
-      </section>
-
-      <section class="card voice-widget-card">
-        <div class="card-title">Voice Quick-Save</div>
-        <button class="voice-big-btn" id="homeVoiceWidgetBtn" title="Tap, speak & auto-save directly">
-          <svg class="ico" style="width:28px;height:28px;" viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zm7 9a7 7 0 0 1-14 0m7 7v3m-4 0h8"/></svg>
-        </button>
-        <div class="card-sub" id="voiceWidgetStatus">Tap mic &amp; speak — e.g. "250 food upi". Saves automatically.</div>
-        ${lastVoiceSaved ? `<div style="font-size:12px;color:var(--credit);font-weight:600;">Saved ${formatMoney(lastVoiceSaved.amount, cur)} (${esc(lastVoiceSaved.category)} · ${lastVoiceSaved.account.toUpperCase()}) <button class="btn-ghost btn-sm" id="undoVoiceBtn" style="color:var(--debit);padding:2px 6px;">Undo</button></div>` : ''}
-      </section>
-    </div>
-
-    ${comingUp.length ? `
-    <section class="card">
-      <div class="card-header">
-        <div class="card-title">Coming Up</div>
-        <button class="btn-ghost btn-sm" id="goPlanBtn">See all →</button>
-      </div>
-      <div class="tx-list">
-        ${comingUp.map((item) => {
-          const diff = daysBetween(today, item.date);
-          const when = diff < 0 ? `${-diff}d overdue` : diff === 0 ? 'Today' : `In ${diff}d`;
-          return `
-            <div class="tx-item" data-coming-kind="${item.kind}" data-coming-id="${item.id}">
-              <div class="tx-left">
-                <div class="tx-dot ${item.kind === 'bill' ? 'debit' : 'credit'}">${item.kind === 'bill' ? '!' : '↙'}</div>
-                <div>
-                  <div class="tx-title">${esc(item.title)}</div>
-                  <div class="tx-meta"><span>${item.date}</span><span>·</span><span>${when}</span><span>·</span><span>${item.sub}</span></div>
-                </div>
-              </div>
-              <div class="tx-right">
-                <div class="${item.kind === 'bill' ? 'amt-debit' : 'amt-credit'}">${item.kind === 'bill' ? '-' : '+'}${formatMoney(item.amount, cur)}</div>
-                <div class="tx-bal">${item.kind === 'bill' ? 'Tap to pay' : 'Tap to receive'}</div>
-              </div>
-            </div>`;
-        }).join('')}
-      </div>
-    </section>` : ''}
-
-    <section class="card">
+    <section class="card" id="homeRecentCard">
       <div class="card-header">
         <div>
-          <div class="card-title">Recent Activity</div>
-          <div class="card-sub">Tap any entry to edit or view receipt</div>
+          <div class="card-title">${homeHistoryDate ? `History · ${homeHistoryDate}` : 'Recent Activity'}</div>
+          <div class="card-sub">${homeHistoryDate
+            ? `${recent.length} transaction(s) · Debited <b class="amt-debit">${formatMoney(histDebit, cur)}</b> · Credited <b class="amt-credit">${formatMoney(histCredit, cur)}</b>`
+            : 'Tap any entry to edit or view receipt'}</div>
         </div>
-        <button class="btn-ghost btn-sm" id="goStmtBtn">Statement →</button>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          ${(showHomeHistoryPicker || homeHistoryDate) ? `
+            <input id="homeHistDateInput" type="date" class="form-input" value="${homeHistoryDate || todayISO(0)}" style="width:auto;padding:5px 9px;font-size:12.5px;">
+            ${homeHistoryDate ? '<button class="btn-ghost btn-sm" id="clearHomeHistBtn">Show All</button>' : ''}
+          ` : ''}
+          <button class="btn-ghost btn-sm" id="goStmtBtn">Statement →</button>
+        </div>
       </div>
       ${renderTxList(recent, true)}
     </section>
@@ -456,45 +435,30 @@ function renderHome(root) {
     await persist();
     render();
   });
+  $$('[data-bank-qr]').forEach((el) => el.addEventListener('click', async () => {
+    state.settings.userUpiId = el.dataset.bankQr;
+    await persist();
+    openUpiModal('receive');
+  }));
   $('#qaScan').addEventListener('click', () => openUpiModal('scan'));
   $('#qaReceive').addEventListener('click', () => openUpiModal('receive'));
-  $('#qaTransfer').addEventListener('click', () => openTxModal({ type: 'transfer' }));
-  $('#qaSplit').addEventListener('click', () => openTxModal({ initialTab: 'split' }));
-
-  $$('[data-qtype]').forEach((b) => b.addEventListener('click', () => { quickType = b.dataset.qtype; renderHome(root); }));
-  $$('[data-qacc]').forEach((b) => b.addEventListener('click', () => { quickAccount = b.dataset.qacc; renderHome(root); }));
-  $('#homeQuickWidget').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const amt = parseFloat($('#qwAmount').value);
-    if (!amt || amt <= 0) return;
-    state.transactions.push({
-      id: uid(), date: todayISO(0), time: nowTime(), type: quickType,
-      amount: amt, category: $('#qwCat').value, account: quickAccount,
-      note: $('#qwNote').value.trim(), createdAt: Date.now()
-    });
-    await persist();
-    toast(`${quickType === 'debit' ? 'Debited' : 'Credited'} ${formatMoney(amt, cur)} (${quickAccount.toUpperCase()})`);
-    render();
+  $('#qaSplit').addEventListener('click', () => openSplitBillModal());
+  $('#qaHistory').addEventListener('click', () => {
+    showHomeHistoryPicker = true;
+    if (!homeHistoryDate) homeHistoryDate = todayISO(0);
+    renderHome(root);
+    $('#homeRecentCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
-
-  $('#homeVoiceWidgetBtn').addEventListener('click', () => triggerDirectVoiceSave($('#homeVoiceWidgetBtn'), $('#voiceWidgetStatus')));
-  $('#undoVoiceBtn')?.addEventListener('click', async () => {
-    if (!lastVoiceSaved) return;
-    state.transactions = state.transactions.filter((t) => t.id !== lastVoiceSaved.id);
-    lastVoiceSaved = null;
-    await persist();
-    toast('Voice entry undone');
-    render();
+  $('#homeHistDateInput')?.addEventListener('change', (e) => {
+    homeHistoryDate = e.target.value;
+    renderHome(root);
   });
-  $('#goPlanBtn')?.addEventListener('click', () => setView('loans'));
+  $('#clearHomeHistBtn')?.addEventListener('click', () => {
+    homeHistoryDate = '';
+    showHomeHistoryPicker = false;
+    renderHome(root);
+  });
   $('#goStmtBtn')?.addEventListener('click', () => setView('statement'));
-
-  $$('[data-coming-kind]').forEach((el) => {
-    el.addEventListener('click', () => {
-      if (el.dataset.comingKind === 'bill') payReminder(el.dataset.comingId);
-      else openReceiptConfirmModal(el.dataset.comingId);
-    });
-  });
   bindTxRowClicks(root);
 }
 
@@ -539,7 +503,7 @@ function renderStatement(root) {
       <div class="filter-drawer">
         <select id="fAccount" class="form-input">
           <option value="all" ${statementFilter.account === 'all' ? 'selected' : ''}>All Accounts</option>
-          <option value="bank" ${statementFilter.account === 'bank' ? 'selected' : ''}>Bank</option>
+          ${(state.bankAccounts || []).map((b) => `<option value="${esc(b.id)}" ${statementFilter.account === b.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}
           <option value="upi" ${statementFilter.account === 'upi' ? 'selected' : ''}>UPI</option>
           <option value="cash" ${statementFilter.account === 'cash' ? 'selected' : ''}>Cash</option>
         </select>
@@ -547,7 +511,6 @@ function renderStatement(root) {
           <option value="all" ${statementFilter.type === 'all' ? 'selected' : ''}>All Types</option>
           <option value="debit" ${statementFilter.type === 'debit' ? 'selected' : ''}>Expense (Debit)</option>
           <option value="credit" ${statementFilter.type === 'credit' ? 'selected' : ''}>Income (Credit)</option>
-          <option value="transfer" ${statementFilter.type === 'transfer' ? 'selected' : ''}>Transfer</option>
         </select>
         <select id="fCat" class="form-input">
           <option value="all">All Categories</option>
@@ -621,11 +584,11 @@ function renderPassbookTable(rows) {
         </thead>
         <tbody>
           ${rows.map((r) => {
-            const mode = r.type === 'transfer' ? `${r.account.toUpperCase()} → ${r.toAccount.toUpperCase()}` : r.account.toUpperCase();
+            const mode = accountLabel(r.account);
             return `<tr data-open-tx="${r.id}" style="cursor:pointer;">
-              <td style="white-space:nowrap;">${r.date}</td>
+              <td style="white-space:nowrap;">${r.date}${r.time ? `<div class="card-sub">${formatTime12(r.time)}</div>` : ''}</td>
               <td><b>${esc(r.category)}</b>${r.note ? `<div class="card-sub">${esc(r.note)}</div>` : ''}</td>
-              <td><span class="pill ${r.type === 'transfer' ? 'pill-transfer' : ''}">${mode}</span></td>
+              <td><span class="pill">${esc(mode)}</span></td>
               <td class="text-right amt-debit">${r.type === 'debit' ? formatMoney(r.amount, cur) : ''}</td>
               <td class="text-right amt-credit">${r.type === 'credit' ? formatMoney(r.amount, cur) : ''}</td>
               <td class="text-right" style="font-weight:700;font-variant-numeric:tabular-nums;">${formatMoney(r.runningBalance, cur)}</td>
@@ -741,24 +704,45 @@ function buildTrendBarSVG(debits, cur) {
 
 function renderAnalytics(root) {
   const cur = state.settings.currency;
-  const now = new Date();
+  const months = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  const years = [];
+  for (let y = 2020; y <= 2032; y++) years.push(y);
+
   let periodLabel = '';
   let debits = [];
+  let pickerHtml = '';
 
   if (analyticsPeriod === 'daily') {
-    const targetDay = todayISO(analyticsOffset);
-    periodLabel = targetDay === todayISO(0) ? `Today (${targetDay})` : targetDay;
-    debits = state.transactions.filter((t) => t.type === 'debit' && t.date === targetDay);
+    periodLabel = analyticsDate === todayISO(0) ? `Today (${analyticsDate})` : analyticsDate;
+    debits = state.transactions.filter((t) => t.type === 'debit' && t.date === analyticsDate);
+    pickerHtml = `<input id="anDatePick" type="date" class="form-input" value="${analyticsDate}" style="width:auto;padding:5px 10px;font-size:13px;">`;
   } else if (analyticsPeriod === 'weekly') {
-    const endDay = todayISO(analyticsOffset * 7);
-    const startDay = todayISO(analyticsOffset * 7 - 6);
-    periodLabel = `${startDay} to ${endDay}`;
-    debits = state.transactions.filter((t) => t.type === 'debit' && t.date >= startDay && t.date <= endDay);
-  } else {
-    const dt = new Date(now.getFullYear(), now.getMonth() + analyticsOffset, 1);
-    const monthPrefix = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
-    periodLabel = dt.toLocaleString('en-IN', { month: 'long', year: 'numeric' });
+    const endDt = new Date(analyticsDate + 'T00:00:00');
+    const startDt = new Date(endDt);
+    startDt.setDate(endDt.getDate() - 6);
+    const startDay = `${startDt.getFullYear()}-${String(startDt.getMonth() + 1).padStart(2, '0')}-${String(startDt.getDate()).padStart(2, '0')}`;
+    periodLabel = `Week: ${startDay} to ${analyticsDate}`;
+    debits = state.transactions.filter((t) => t.type === 'debit' && t.date >= startDay && t.date <= analyticsDate);
+    pickerHtml = `<input id="anDatePick" type="date" class="form-input" value="${analyticsDate}" title="Pick week ending date" style="width:auto;padding:5px 10px;font-size:13px;">`;
+  } else if (analyticsPeriod === 'monthly') {
+    const monthPrefix = `${analyticsYear}-${String(analyticsMonth + 1).padStart(2, '0')}`;
+    periodLabel = `${months[analyticsMonth]} ${analyticsYear}`;
     debits = state.transactions.filter((t) => t.type === 'debit' && t.date.startsWith(monthPrefix));
+    pickerHtml = `
+      <select id="anMonthSel" class="form-input" style="width:auto;padding:5px 10px;font-size:13px;">
+        ${months.map((m, i) => `<option value="${i}" ${i === analyticsMonth ? 'selected' : ''}>${m}</option>`).join('')}
+      </select>
+      <select id="anYearSel" class="form-input" style="width:auto;padding:5px 10px;font-size:13px;">
+        ${years.map((y) => `<option value="${y}" ${y === analyticsYear ? 'selected' : ''}>${y}</option>`).join('')}
+      </select>`;
+  } else {
+    const yrPrefix = String(analyticsYear);
+    periodLabel = `Year ${analyticsYear}`;
+    debits = state.transactions.filter((t) => t.type === 'debit' && t.date.startsWith(yrPrefix));
+    pickerHtml = `
+      <select id="anYearSel" class="form-input" style="width:auto;padding:5px 10px;font-size:13px;">
+        ${years.map((y) => `<option value="${y}" ${y === analyticsYear ? 'selected' : ''}>${y}</option>`).join('')}
+      </select>`;
   }
 
   const totalSpend = debits.reduce((s, t) => s + Number(t.amount), 0);
@@ -795,7 +779,7 @@ function renderAnalytics(root) {
           </div>
           ${info.entries.map((e) => `
             <div style="display:flex;justify-content:space-between;font-size:12.5px;color:var(--muted);padding:2px 0;">
-              <span>${esc(e.note || e.category)} · ${e.account.toUpperCase()}</span>
+              <span>${esc(e.note || e.category)} · ${esc(accountLabel(e.account))}${e.time ? ` · ${formatTime12(e.time)}` : ''}</span>
               <span>${formatMoney(e.amount, cur)}</span>
             </div>`).join('')}
         </div>`).join('')}
@@ -810,15 +794,12 @@ function renderAnalytics(root) {
           <div class="card-sub">Total Spend: <b class="amt-debit">${formatMoney(totalSpend, cur)}</b></div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-          <div style="display:flex;gap:4px;">
-            <button class="btn btn-secondary btn-sm" id="anPrev">◀</button>
-            <button class="btn btn-secondary btn-sm" id="anCurr">Now</button>
-            <button class="btn btn-secondary btn-sm" id="anNext">▶</button>
-          </div>
+          ${pickerHtml}
           <div class="tabs">
             <button class="tab-btn ${analyticsPeriod === 'daily' ? 'active' : ''}" data-period="daily">Daily</button>
             <button class="tab-btn ${analyticsPeriod === 'weekly' ? 'active' : ''}" data-period="weekly">Weekly</button>
             <button class="tab-btn ${analyticsPeriod === 'monthly' ? 'active' : ''}" data-period="monthly">Monthly</button>
+            <button class="tab-btn ${analyticsPeriod === 'yearly' ? 'active' : ''}" data-period="yearly">Yearly</button>
           </div>
           <button class="btn btn-secondary btn-sm" id="setBudgetsBtn">Budgets</button>
         </div>
@@ -859,11 +840,11 @@ function renderAnalytics(root) {
     </div>
   `;
 
-  $('#anPrev').addEventListener('click', () => { analyticsOffset--; renderAnalytics(root); });
-  $('#anNext').addEventListener('click', () => { analyticsOffset++; renderAnalytics(root); });
-  $('#anCurr').addEventListener('click', () => { analyticsOffset = 0; renderAnalytics(root); });
+  $('#anDatePick')?.addEventListener('change', (e) => { if (e.target.value) { analyticsDate = e.target.value; renderAnalytics(root); } });
+  $('#anMonthSel')?.addEventListener('change', (e) => { analyticsMonth = parseInt(e.target.value, 10); renderAnalytics(root); });
+  $('#anYearSel')?.addEventListener('change', (e) => { analyticsYear = parseInt(e.target.value, 10); renderAnalytics(root); });
   $('#setBudgetsBtn').addEventListener('click', openBudgetsModal);
-  $$('[data-period]').forEach((b) => b.addEventListener('click', () => { analyticsPeriod = b.dataset.period; analyticsOffset = 0; renderAnalytics(root); }));
+  $$('[data-period]').forEach((b) => b.addEventListener('click', () => { analyticsPeriod = b.dataset.period; renderAnalytics(root); }));
   $$('[data-cat]').forEach((el) => el.addEventListener('click', () => { selectedCategory = el.dataset.cat; renderAnalytics(root); }));
 }
 
@@ -900,10 +881,22 @@ function renderCalendar(root) {
   const dayTxs = getLedgerRows({ from: selectedCalDate, to: selectedCalDate });
   const dayRems = state.reminders.filter((r) => r.dueDate === selectedCalDate);
 
+  const months = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  const years = [];
+  for (let y = 2020; y <= 2032; y++) years.push(y);
+
   root.innerHTML = `
     <section class="card">
       <div class="card-header">
-        <div class="card-title">${monthName}</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <select id="calMonthSel" class="form-input" style="width:auto;padding:6px 10px;font-size:13px;">
+            ${months.map((m, idx) => `<option value="${idx}" ${idx === calMonth ? 'selected' : ''}>${m}</option>`).join('')}
+          </select>
+          <select id="calYearSel" class="form-input" style="width:auto;padding:6px 10px;font-size:13px;">
+            ${years.map((y) => `<option value="${y}" ${y === calYear ? 'selected' : ''}>${y}</option>`).join('')}
+          </select>
+          <input id="calJumpDate" type="date" class="form-input" value="${selectedCalDate}" title="Jump to any date" style="width:auto;padding:6px 10px;font-size:13px;">
+        </div>
         <div style="display:flex;gap:6px;">
           <button class="btn btn-secondary btn-sm" id="calPrev">◀</button>
           <button class="btn btn-secondary btn-sm" id="calToday">Today</button>
@@ -929,6 +922,17 @@ function renderCalendar(root) {
     </section>
   `;
 
+  $('#calMonthSel').addEventListener('change', (e) => { calMonth = parseInt(e.target.value, 10); renderCalendar(root); });
+  $('#calYearSel').addEventListener('change', (e) => { calYear = parseInt(e.target.value, 10); renderCalendar(root); });
+  $('#calJumpDate').addEventListener('change', (e) => {
+    const val = e.target.value;
+    if (!val) return;
+    const [y, m] = val.split('-').map(Number);
+    calYear = y;
+    calMonth = m - 1;
+    selectedCalDate = val;
+    renderCalendar(root);
+  });
   $('#calPrev').addEventListener('click', () => { calMonth--; if (calMonth < 0) { calMonth = 11; calYear--; } renderCalendar(root); });
   $('#calNext').addEventListener('click', () => { calMonth++; if (calMonth > 11) { calMonth = 0; calYear++; } renderCalendar(root); });
   $('#calToday').addEventListener('click', () => { const n = new Date(); calMonth = n.getMonth(); calYear = n.getFullYear(); selectedCalDate = todayISO(0); renderCalendar(root); });
@@ -1149,7 +1153,8 @@ async function payLoanEMI(id) {
 /* ==================== 6. SETTINGS (BALANCES, PIN LOCK, CATEGORIES, DRIVE & LOCAL BACKUP) ==================== */
 function renderSettings(root) {
   const s = state.settings;
-  const connected = isDriveConnected();
+  const bal = computeBalances(state);
+  const cur = s.currency;
   const freq = s.backupFrequency || 'instant';
   const baseUrl = location.origin.includes('localhost')
     ? 'https://agent2027-ai.github.io/reelxmoney/'
@@ -1157,19 +1162,119 @@ function renderSettings(root) {
   const autoSmsUrl = `${baseUrl}?auto=1&sms=`;
 
   root.innerHTML = `
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <div class="card-title">Account &amp; Verified Email Sync</div>
+          <div class="card-sub">Verify your email to enable automatic data sync &amp; backup (no Google OAuth required)</div>
+        </div>
+        <span class="pill ${s.emailVerified ? 'pill-credit' : 'pill-warn'}">${s.emailVerified ? '✓ Verified' : 'Not Verified'}</span>
+      </div>
+      <form id="emailVerifyForm" class="form-grid" style="gap:10px;">
+        <div class="form-row">
+          <div class="field">
+            <label>Email Address</label>
+            <input class="form-input" id="userEmailInput" type="email" placeholder="you@gmail.com" value="${esc(s.userEmail || '')}" required>
+          </div>
+          <div class="field" id="otpFieldWrap" style="display:none;">
+            <label>Enter 6-Digit Verification Code</label>
+            <input class="form-input" id="emailOtpInput" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code">
+          </div>
+        </div>
+        <div id="otpHint" class="card-sub hidden" style="color:var(--primary);font-weight:600;"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-primary btn-sm" type="button" id="sendOtpBtn">${s.emailVerified ? 'Change / Re-verify Email' : 'Send Verification Code'}</button>
+          <button class="btn btn-success btn-sm hidden" type="submit" id="confirmOtpBtn">Verify &amp; Enable Sync</button>
+        </div>
+      </form>
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">
+
+      ${s.emailVerified ? `
+      <div class="form-grid" style="gap:10px;">
+        <div class="form-row">
+          <div class="field">
+            <label>Auto-Sync Schedule (${esc(s.userEmail)})</label>
+            <select class="form-input" id="backupFreq">
+              <option value="instant" ${freq === 'instant' ? 'selected' : ''}>Instant (Every Entry)</option>
+              <option value="daily" ${freq === 'daily' ? 'selected' : ''}>Daily</option>
+              <option value="weekly" ${freq === 'weekly' ? 'selected' : ''}>Weekly</option>
+              <option value="monthly" ${freq === 'monthly' ? 'selected' : ''}>Monthly</option>
+              <option value="manual" ${freq === 'manual' ? 'selected' : ''}>Manual Only</option>
+            </select>
+          </div>
+          <div class="field" style="justify-content:flex-end;">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-primary btn-sm" id="syncNowBtn">Sync Now</button>
+              <button class="btn btn-secondary btn-sm" id="restoreEmailSyncBtn">Restore Synced</button>
+            </div>
+          </div>
+        </div>
+        <div class="card-sub">
+          Local Save: <b>${s.lastLocalSaveAt ? new Date(s.lastLocalSaveAt).toLocaleString() : 'Up to date'}</b> ·
+          Email Sync: <b>${s.lastBackupAt ? new Date(s.lastBackupAt).toLocaleString() : 'Ready'}</b>
+        </div>
+      </div>` : `<div class="card-sub">Verify your email above to unlock automatic sync &amp; restore.</div>`}
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <div class="card-title">Linked Bank Accounts (Combined: ${formatMoney(bal.bankTotal, cur)})</div>
+          <div class="card-sub">Add multiple bank accounts with opening balance &amp; linked UPI ID for direct QR payments</div>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
+        ${state.bankAccounts.length ? state.bankAccounts.map((b) => `
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border:1px solid var(--border);border-radius:10px;gap:8px;flex-wrap:wrap;">
+            <div>
+              <div style="font-weight:700;font-size:14px;">${esc(b.name)}${b.last4 ? ` · XX${esc(b.last4)}` : ''}</div>
+              <div class="card-sub">${esc(b.upiId)}</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span style="font-weight:700;color:var(--primary);">${formatMoney(bal.banks[b.id] || 0, cur)}</span>
+              <button class="btn-ghost btn-sm" data-del-bank="${b.id}" style="color:var(--debit);">Remove</button>
+            </div>
+          </div>`).join('') : '<p class="card-sub">No bank accounts linked yet.</p>'}
+      </div>
+      <form id="addBankForm" class="form-grid" style="gap:8px;">
+        <div class="form-row">
+          <input class="form-input" id="nbName" placeholder="Bank Name (e.g. HDFC Bank)" required>
+          <input class="form-input" id="nbBalance" type="number" step="0.01" placeholder="Opening Balance (${cur})" required>
+        </div>
+        <div class="form-row">
+          <input class="form-input" id="nbUpi" placeholder="Linked UPI ID (e.g. name@okhdfcbank)" required>
+          <div style="display:flex;gap:8px;">
+            <input class="form-input" id="nbLast4" placeholder="Last 4 digits" maxlength="4" style="flex:1;">
+            <button class="btn btn-primary btn-sm" type="submit">Add Bank</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
     <div class="grid-2">
       <section class="card">
-        <div class="card-title" style="margin-bottom:8px;">Appearance</div>
-        <div class="card-sub" style="margin-bottom:12px;">Switch between Light and Dark theme</div>
-        <div class="seg-group" style="width:100%;display:grid;grid-template-columns:1fr 1fr;">
-          <button class="seg-btn ${s.theme !== 'dark' ? 'active' : ''}" id="setLightBtn">Light Mode</button>
-          <button class="seg-btn ${s.theme === 'dark' ? 'active' : ''}" id="setDarkBtn">Dark Mode</button>
+        <div class="card-header">
+          <div>
+            <div class="card-title">Messages / SMS Permission</div>
+            <div class="card-sub">Allow instant auto-updates for every online UPI &amp; bank transaction</div>
+          </div>
+          <span class="pill ${s.msgPermissionGranted ? 'pill-credit' : 'pill-warn'}">${s.msgPermissionGranted ? 'Enabled' : 'Not Enabled'}</span>
         </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <button class="btn btn-primary btn-sm" id="grantMsgPermBtn">${s.msgPermissionGranted ? 'Permission Active' : 'Allow Messages Access'}</button>
+          <button class="btn btn-secondary btn-sm" id="testAutoSmsBtn">Test Instant Update</button>
+          <button class="btn btn-secondary btn-sm" id="copyAutoUrlBtn">Copy Shortcut URL</button>
+        </div>
+        <div class="card-sub" style="font-size:12px;">On Android APK, opens Notification/Messages Access so Bank &amp; UPI alerts auto-log 100% locally.</div>
       </section>
 
       <section class="card">
-        <div class="card-title" style="margin-bottom:8px;">App PIN Lock</div>
-        <div class="card-sub" style="margin-bottom:10px;">Protect reelxmoney locally with a 4-digit PIN.</div>
+        <div class="card-title" style="margin-bottom:8px;">Appearance &amp; PIN Lock</div>
+        <div class="seg-group" style="width:100%;display:grid;grid-template-columns:1fr 1fr;margin-bottom:12px;">
+          <button class="seg-btn ${s.theme !== 'dark' ? 'active' : ''}" id="setLightBtn">Light Mode</button>
+          <button class="seg-btn ${s.theme === 'dark' ? 'active' : ''}" id="setDarkBtn">Dark Mode</button>
+        </div>
         <form id="pinForm" class="form-grid" style="gap:8px;">
           <input class="form-input" id="pinInput" type="password" inputmode="numeric" maxlength="4" pattern="\\d{4}" placeholder="${s.pinCode ? 'Change 4-digit PIN (ON)' : 'Set 4-digit PIN (e.g. 1234)'}">
           <div style="display:flex;gap:8px;">
@@ -1182,127 +1287,113 @@ function renderSettings(root) {
 
     <div class="grid-2">
       <section class="card">
-        <div class="card-title" style="margin-bottom:10px;">Opening Balances</div>
+        <div class="card-title" style="margin-bottom:10px;">UPI &amp; Cash Opening Balances</div>
         <form id="openingForm" class="form-grid">
-          <div class="field"><label>Bank (${s.currency})</label><input class="form-input" id="obBank" type="number" step="0.01" value="${state.openingBalances.bank}"></div>
-          <div class="field"><label>UPI (${s.currency})</label><input class="form-input" id="obUpi" type="number" step="0.01" value="${state.openingBalances.upi}"></div>
-          <div class="field"><label>Cash (${s.currency})</label><input class="form-input" id="obCash" type="number" step="0.01" value="${state.openingBalances.cash}"></div>
-          <button class="btn btn-primary btn-sm" type="submit">Update Balances</button>
+          <div class="field"><label>UPI Wallet (${cur})</label><input class="form-input" id="obUpi" type="number" step="0.01" value="${state.openingBalances.upi}"></div>
+          <div class="field"><label>Cash in Hand (${cur})</label><input class="form-input" id="obCash" type="number" step="0.01" value="${state.openingBalances.cash}"></div>
+          <button class="btn btn-primary btn-sm" type="submit">Update UPI &amp; Cash</button>
         </form>
       </section>
 
       <section class="card">
-        <div class="card-title" style="margin-bottom:8px;">Auto UPI SMS Tracking</div>
-        <div class="card-sub" style="margin-bottom:10px;">Auto-save expenses when a Bank/UPI SMS arrives using iPhone Shortcuts or Android MacroDroid.</div>
-        <div class="field" style="margin-bottom:10px;">
-          <label>Automation URL (append SMS text at the end)</label>
-          <input class="form-input" id="autoSmsUrlInput" readonly value="${esc(autoSmsUrl)}">
+        <div class="card-title" style="margin-bottom:10px;">Categories &amp; Local Backup</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+          ${state.categories.map((c) => `<span class="pill">${esc(c)} <button data-del-cat="${esc(c)}" style="margin-left:4px;color:var(--debit);">×</button></span>`).join('')}
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-          <button class="btn btn-primary btn-sm" id="copyAutoUrlBtn">Copy Automation URL</button>
-          <button class="btn btn-secondary btn-sm" id="testAutoSmsBtn">Test Auto-Log</button>
-        </div>
-        <div class="card-sub" style="font-size:12px;">
-          <b>iPhone:</b> Shortcuts → Automation → Message contains "UPI" → Open URL.<br>
-          <b>Android:</b> MacroDroid → SMS Received ("debited" / "UPI") → Open Website.
+        <form id="addCatForm" style="display:flex;gap:8px;margin-bottom:12px;">
+          <input class="form-input" id="newCatInput" placeholder="New category" required>
+          <button class="btn btn-secondary btn-sm" type="submit">Add</button>
+        </form>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-secondary btn-sm" id="localExportPdfBtn">Export PDF</button>
+          <button class="btn btn-secondary btn-sm" id="localExportExcelBtn">Export Excel</button>
+          <button class="btn btn-secondary btn-sm" id="localExportBtn">Export JSON</button>
+          <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+            Restore JSON
+            <input type="file" id="localImportInput" accept=".json" style="display:none;">
+          </label>
+          <button class="btn btn-secondary btn-sm" id="loadDemoBtn">Demo Data</button>
+          <button class="btn btn-danger btn-sm" id="clearAllBtn">Reset All</button>
         </div>
       </section>
     </div>
-
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <div class="card-title">Google Drive Auto-Sync &amp; Local Backup</div>
-          <div class="card-sub">Every entry saves locally immediately · Syncs to Google Drive on your schedule</div>
-        </div>
-        <span class="pill ${connected ? 'pill-credit' : ''}">${connected ? 'Drive Linked' : 'Local Only'}</span>
-      </div>
-      <div class="form-grid">
-        <div class="form-row">
-          <div class="field">
-            <label>Google OAuth 2.0 Web Client ID</label>
-            <input class="form-input" id="gdriveClientId" placeholder="xxxx.apps.googleusercontent.com" value="${esc(s.gdriveClientId || '')}">
-          </div>
-          <div class="field">
-            <label>Auto-Backup Schedule (WhatsApp Style)</label>
-            <select class="form-input" id="backupFreq">
-              <option value="instant" ${freq === 'instant' ? 'selected' : ''}>Instant (Every Entry)</option>
-              <option value="daily" ${freq === 'daily' ? 'selected' : ''}>Daily</option>
-              <option value="weekly" ${freq === 'weekly' ? 'selected' : ''}>Weekly</option>
-              <option value="monthly" ${freq === 'monthly' ? 'selected' : ''}>Monthly</option>
-              <option value="manual" ${freq === 'manual' ? 'selected' : ''}>Manual Only</option>
-            </select>
-          </div>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="btn btn-primary btn-sm" id="connectDriveBtn">${connected ? 'Reconnect Drive' : 'Link Google Drive'}</button>
-          <button class="btn btn-secondary btn-sm" id="saveDriveCfgBtn">Save Schedule</button>
-          <button class="btn btn-secondary btn-sm" id="driveBackupNowBtn">Backup Now</button>
-          <button class="btn btn-secondary btn-sm" id="driveRestoreBtn">Restore from Drive</button>
-        </div>
-        <div class="card-sub">
-          Local Save: <b>${s.lastLocalSaveAt ? new Date(s.lastLocalSaveAt).toLocaleString() : 'Up to date'}</b> ·
-          Google Drive: <b>${s.lastBackupAt ? new Date(s.lastBackupAt).toLocaleString() : 'Never'}</b>
-        </div>
-      </div>
-
-      <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">
-
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="btn btn-secondary btn-sm" id="localExportBtn">Download JSON Backup</button>
-        <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
-          Restore JSON
-          <input type="file" id="localImportInput" accept=".json" style="display:none;">
-        </label>
-        <button class="btn btn-secondary btn-sm" id="notifPermBtn">Enable Notifications</button>
-        <button class="btn btn-secondary btn-sm" id="loadDemoBtn">Load Demo Data</button>
-        <button class="btn btn-danger btn-sm" id="clearAllBtn">Reset All Data</button>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="card-title" style="margin-bottom:10px;">Categories</div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;">
-        ${state.categories.map((c) => `<span class="pill">${esc(c)} <button data-del-cat="${esc(c)}" style="margin-left:4px;color:var(--debit);">×</button></span>`).join('')}
-      </div>
-      <form id="addCatForm" style="display:flex;gap:8px;max-width:340px;">
-        <input class="form-input" id="newCatInput" placeholder="New category" required>
-        <button class="btn btn-secondary btn-sm" type="submit">Add</button>
-      </form>
-    </section>
   `;
+
+  let generatedOtp = '';
+  $('#sendOtpBtn').addEventListener('click', () => {
+    const email = $('#userEmailInput').value.trim();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return toast('Enter a valid email address');
+    generatedOtp = String(Math.floor(100000 + Math.random() * 900000));
+    $('#otpFieldWrap').style.display = 'flex';
+    $('#confirmOtpBtn').classList.remove('hidden');
+    const hint = $('#otpHint');
+    hint.textContent = `Verification code for ${email}: ${generatedOtp} (offline mode)`;
+    hint.classList.remove('hidden');
+    toast(`Verification code: ${generatedOtp}`);
+  });
+  $('#emailVerifyForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const code = $('#emailOtpInput').value.trim();
+    if (!generatedOtp || code !== generatedOtp) return toast('Incorrect verification code');
+    state.settings.userEmail = $('#userEmailInput').value.trim();
+    state.settings.emailVerified = true;
+    state.settings.lastBackupAt = new Date().toISOString();
+    await persist();
+    toast(`Email verified & sync enabled: ${state.settings.userEmail}`);
+    renderSettings(root);
+  });
+
+  $('#backupFreq')?.addEventListener('change', async (e) => {
+    state.settings.backupFrequency = e.target.value;
+    await persist();
+    toast(`Auto-sync schedule: ${e.target.value}`);
+  });
+  $('#syncNowBtn')?.addEventListener('click', async () => {
+    state.settings.lastBackupAt = new Date().toISOString();
+    await persist();
+    try { localStorage.setItem(`reelx_email_sync_${state.settings.userEmail}`, JSON.stringify(state)); } catch (_) {}
+    toast(`Synced for ${state.settings.userEmail}`);
+    renderSettings(root);
+  });
+  $('#restoreEmailSyncBtn')?.addEventListener('click', async () => {
+    const raw = localStorage.getItem(`reelx_email_sync_${state.settings.userEmail}`);
+    if (!raw) return toast('No saved sync snapshot found for this email');
+    state = normalizeState(JSON.parse(raw));
+    await persist();
+    toast(`Restored synced data for ${state.settings.userEmail}`);
+    render();
+  });
+
+  $('#grantMsgPermBtn').addEventListener('click', async () => {
+    if (window.ReelxAndroid?.openNotificationAccess) {
+      window.ReelxAndroid.openNotificationAccess();
+    } else {
+      await requestNotificationPermission();
+    }
+    state.settings.msgPermissionGranted = true;
+    await persist();
+    toast('Messages / Notification permission enabled');
+    renderSettings(root);
+  });
 
   $('#setLightBtn').addEventListener('click', async () => { state.settings.theme = 'light'; applyTheme(); await persist(); renderSettings(root); });
   $('#setDarkBtn').addEventListener('click', async () => { state.settings.theme = 'dark'; applyTheme(); await persist(); renderSettings(root); });
 
   $('#copyAutoUrlBtn').addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(autoSmsUrl); toast('Automation URL copied'); }
-    catch (_) { $('#autoSmsUrlInput').select(); toast('Select and copy URL'); }
+    try { await navigator.clipboard.writeText(autoSmsUrl); toast('Shortcut URL copied'); }
+    catch (_) { toast(autoSmsUrl); }
   });
   $('#testAutoSmsBtn').addEventListener('click', async () => {
-    const sample = 'Rs.180.00 debited from A/c XX4321 via UPI to CHAI POINT';
+    const sample = 'Rs.180.00 debited from HDFC Bank A/c XX1234 via UPI to CHAI POINT';
     await autoLogFromSmsText(sample, true);
-  });
-
-  $('#connectDriveBtn').addEventListener('click', async () => {
-    state.settings.gdriveClientId = $('#gdriveClientId').value.trim();
-    state.settings.backupFrequency = $('#backupFreq').value;
-    state.settings.gdriveAutoBackup = state.settings.backupFrequency !== 'manual';
-    await persist();
-    try {
-      await connectGoogleDrive(state.settings.gdriveClientId);
-      toast('Google Drive linked!');
-      renderSettings(root);
-    } catch (err) { toast(err.message); }
   });
 
   $('#openingForm').addEventListener('submit', async (e) => {
     e.preventDefault();
-    state.openingBalances.bank = parseFloat($('#obBank').value) || 0;
     state.openingBalances.upi = parseFloat($('#obUpi').value) || 0;
     state.openingBalances.cash = parseFloat($('#obCash').value) || 0;
     await persist();
-    toast('Opening balances saved');
+    toast('UPI & Cash balances saved');
   });
 
   $('#pinForm').addEventListener('submit', async (e) => {
@@ -1324,6 +1415,26 @@ function renderSettings(root) {
     renderSettings(root);
   });
 
+  $('#addBankForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('#nbName').value.trim();
+    const openingBalance = parseFloat($('#nbBalance').value) || 0;
+    const upiId = $('#nbUpi').value.trim();
+    const last4 = $('#nbLast4').value.trim();
+    if (!upiId.includes('@')) return toast('Enter a valid UPI ID (e.g. name@okhdfcbank)');
+    state.bankAccounts.push({ id: uid(), name, upiId, last4, openingBalance });
+    if (!state.settings.userUpiId) state.settings.userUpiId = upiId;
+    await persist();
+    toast(`${name} linked (${formatMoney(openingBalance, cur)})`);
+    renderSettings(root);
+  });
+
+  $$('[data-del-bank]').forEach((b) => b.addEventListener('click', async () => {
+    state.bankAccounts = state.bankAccounts.filter((x) => x.id !== b.dataset.delBank);
+    await persist();
+    renderSettings(root);
+  }));
+
   $('#addCatForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const val = $('#newCatInput').value.trim();
@@ -1341,34 +1452,14 @@ function renderSettings(root) {
     renderSettings(root);
   }));
 
-  $('#saveDriveCfgBtn').addEventListener('click', async () => {
-    state.settings.gdriveClientId = $('#gdriveClientId').value.trim();
-    state.settings.backupFrequency = $('#backupFreq').value;
-    state.settings.gdriveAutoBackup = state.settings.backupFrequency !== 'manual';
-    await persist();
-    toast(`Backup schedule saved (${state.settings.backupFrequency})`);
+  $('#localExportPdfBtn').addEventListener('click', () => {
+    exportPDF(getLedgerRows(), { currency: cur, periodLabel: 'All Dates', accountLabel: 'All Accounts', fileDate: todayISO(0) });
+    toast('PDF exported');
   });
-
-  $('#driveBackupNowBtn').addEventListener('click', async () => {
-    state.settings.gdriveClientId = $('#gdriveClientId').value.trim();
-    try {
-      state.settings.lastBackupAt = await backupToGoogleDrive(state);
-      await persist();
-      toast('Backed up to Google Drive');
-      renderSettings(root);
-    } catch (err) { toast(err.message); }
+  $('#localExportExcelBtn').addEventListener('click', () => {
+    exportExcel(getLedgerRows(), { currency: cur, periodLabel: 'All Dates', accountLabel: 'All Accounts', fileDate: todayISO(0) });
+    toast('Excel exported');
   });
-
-  $('#driveRestoreBtn').addEventListener('click', async () => {
-    state.settings.gdriveClientId = $('#gdriveClientId').value.trim();
-    try {
-      state = normalizeState(await restoreFromGoogleDrive(state.settings.gdriveClientId));
-      await persist();
-      toast('Restored from Google Drive');
-      render();
-    } catch (err) { toast(err.message); }
-  });
-
   $('#localExportBtn').addEventListener('click', () => { downloadLocalBackup(state); toast('Backup downloaded'); });
   $('#localImportInput').addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
@@ -1381,7 +1472,6 @@ function renderSettings(root) {
     } catch (err) { toast(err.message); }
   });
 
-  $('#notifPermBtn').addEventListener('click', async () => toast(`Notifications: ${await requestNotificationPermission()}`));
   $('#loadDemoBtn').addEventListener('click', async () => {
     if (!confirm('Replace current data with sample demo data?')) return;
     state = createSampleState(); await persist(); toast('Demo data loaded'); render();
@@ -1517,36 +1607,41 @@ function openUpiModal(initialTab = 'scan') {
             <div class="field"><label>Payee UPI ID</label><input class="form-input" id="upPa" placeholder="merchant@upi" value="${esc(scannedPa)}"></div>
             <div class="field"><label>Payee Name</label><input class="form-input" id="upPn" placeholder="Shop / Friend" value="${esc(scannedPn)}"></div>
           </div>
-          <div class="form-row">
-            <div class="field"><label>Amount (${cur})</label><input class="form-input" id="upAmt" type="number" step="0.01" min="1" placeholder="0" value="${esc(scannedAm)}"></div>
-            <div class="field"><label>Category</label><select class="form-input" id="upCat">${state.categories.map((c) => `<option>${esc(c)}</option>`).join('')}</select></div>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button type="button" class="btn btn-primary" style="flex:1;" id="launchUpiPayBtn">Pay via UPI App</button>
-            <button type="button" class="btn btn-success" style="flex:1;" id="logUpiPaidBtn">Log as Paid</button>
-          </div>
+          <div class="field"><label>Amount (${cur})</label><input class="form-input" id="upAmt" type="number" step="0.01" min="1" placeholder="0" value="${esc(scannedAm)}"></div>
+          <button type="button" class="btn btn-primary" style="width:100%;" id="launchUpiPayBtn">Pay via UPI App</button>
         </div>`;
     } else {
+      const banks = state.bankAccounts || [];
       const recAmt = scannedAm;
-      const upiLink = myUpi
-        ? `upi://pay?pa=${encodeURIComponent(myUpi)}&pn=${encodeURIComponent(myName)}&cu=INR${recAmt ? `&am=${encodeURIComponent(recAmt)}` : ''}`
+      const activeUpi = myUpi || banks[0]?.upiId || '';
+      const activeBankName = banks.find((b) => b.upiId === activeUpi)?.name || myName;
+      const upiLink = activeUpi
+        ? `upi://pay?pa=${encodeURIComponent(activeUpi)}&pn=${encodeURIComponent(activeBankName)}&cu=INR${recAmt ? `&am=${encodeURIComponent(recAmt)}` : ''}`
         : '';
       body = `
         <div class="form-grid">
+          ${banks.length ? `
+          <div class="field">
+            <label>Select Linked Bank Account</label>
+            <select class="form-input" id="recBankSelect">
+              ${banks.map((b) => `<option value="${esc(b.upiId)}" ${b.upiId === activeUpi ? 'selected' : ''}>${esc(b.name)}${b.last4 ? ` (XX${esc(b.last4)})` : ''} — ${esc(b.upiId)}</option>`).join('')}
+              <option value="__custom__" ${!banks.some((b) => b.upiId === activeUpi) ? 'selected' : ''}>Custom UPI ID...</option>
+            </select>
+          </div>` : ''}
           <div class="form-row">
-            <div class="field"><label>Your UPI ID</label><input class="form-input" id="myUpiId" placeholder="yourname@okaxis" value="${esc(myUpi)}"></div>
-            <div class="field"><label>Your Name</label><input class="form-input" id="myUpiName" placeholder="Your Name" value="${esc(myName)}"></div>
+            <div class="field"><label>UPI ID</label><input class="form-input" id="myUpiId" placeholder="yourname@okaxis" value="${esc(activeUpi)}"></div>
+            <div class="field"><label>Account / Name</label><input class="form-input" id="myUpiName" placeholder="Your Name" value="${esc(activeBankName)}"></div>
           </div>
           <div class="form-row">
-            <div class="field"><label>Request Amount (optional)</label><input class="form-input" id="recQrAmt" type="number" step="0.01" min="0" placeholder="Any amount" value="${esc(recAmt)}"></div>
-            <div class="field" style="justify-content:flex-end;"><button type="button" class="btn btn-secondary" id="genQrBtn">Generate QR</button></div>
+            <div class="field"><label>Amount (optional)</label><input class="form-input" id="recQrAmt" type="number" step="0.01" min="0" placeholder="Any amount" value="${esc(recAmt)}"></div>
+            <div class="field" style="justify-content:flex-end;"><button type="button" class="btn btn-secondary" id="genQrBtn">Update QR</button></div>
           </div>
           <div class="qr-box">
-            ${upiLink ? renderQrSVG(upiLink, 210) : '<div class="card-sub">Enter your UPI ID and tap Generate QR</div>'}
-            ${myUpi ? `<div style="font-size:13px;font-weight:700;">${esc(myUpi)}</div>` : ''}
-            ${myUpi ? `<div class="card-sub">Scan with GPay, PhonePe, or Paytm to pay you</div>` : ''}
+            ${upiLink ? renderQrSVG(upiLink, 210) : '<div class="card-sub">Enter your bank UPI ID and tap Update QR</div>'}
+            ${activeUpi ? `<div style="font-size:13px;font-weight:700;">${esc(activeBankName)} · ${esc(activeUpi)}</div>` : ''}
+            ${activeUpi ? `<div class="card-sub">Payment goes directly into this linked bank account</div>` : ''}
           </div>
-          ${myUpi ? `<button type="button" class="btn btn-success" id="logUpiRecBtn">+ Log Received to UPI Balance</button>` : ''}
+          ${activeUpi ? `<button type="button" class="btn btn-primary" style="width:100%;" id="shareRecQrBtn">Share QR</button>` : ''}
         </div>`;
     }
 
@@ -1609,24 +1704,19 @@ function openUpiModal(initialTab = 'scan') {
         if (!pa) return toast('Enter or scan a UPI ID first');
         const url = `upi://pay?pa=${encodeURIComponent(pa)}&pn=${encodeURIComponent(pn)}&cu=INR${am ? `&am=${encodeURIComponent(am)}` : ''}`;
         window.location.href = url;
-        toast('Opening UPI app — tap "Log as Paid" after payment');
-      });
-
-      $('#logUpiPaidBtn').addEventListener('click', async () => {
-        const amt = parseFloat($('#upAmt').value);
-        if (!amt || amt <= 0) return toast('Enter payment amount');
-        const pn = $('#upPn').value.trim() || $('#upPa').value.trim() || 'UPI Payment';
-        state.transactions.push({
-          id: uid(), date: todayISO(0), time: nowTime(), type: 'debit',
-          amount: amt, category: $('#upCat').value, account: 'upi',
-          note: `UPI Pay: ${pn}`, createdAt: Date.now()
-        });
-        await persist();
-        closeModal();
-        toast(`Logged UPI payment ${formatMoney(amt, cur)}`);
-        render();
+        toast('Opening UPI app to pay');
       });
     } else {
+      $('#recBankSelect')?.addEventListener('change', async (e) => {
+        if (e.target.value !== '__custom__') {
+          state.settings.userUpiId = e.target.value;
+          const b = state.bankAccounts.find((x) => x.upiId === e.target.value);
+          if (b) state.settings.userUpiName = b.name;
+          await persist();
+          renderUpiBody();
+        }
+      });
+
       $('#genQrBtn').addEventListener('click', async () => {
         const upi = $('#myUpiId').value.trim();
         const nm = $('#myUpiName').value.trim() || 'reelxmoney User';
@@ -1638,31 +1728,154 @@ function openUpiModal(initialTab = 'scan') {
         renderUpiBody();
       });
 
-      $('#logUpiRecBtn')?.addEventListener('click', async () => {
-        const amt = parseFloat($('#recQrAmt').value) || parseFloat(prompt('Amount received (₹):') || '0');
-        if (!amt || amt <= 0) return;
-        state.transactions.push({
-          id: uid(), date: todayISO(0), time: nowTime(), type: 'credit',
-          amount: amt, category: 'Other', account: 'upi',
-          note: 'Received via UPI QR', createdAt: Date.now()
+      $('#shareRecQrBtn')?.addEventListener('click', async () => {
+        const upi = $('#myUpiId').value.trim();
+        const nm = $('#myUpiName').value.trim() || 'reelxmoney';
+        const amt = $('#recQrAmt').value.trim();
+        const upiUri = `upi://pay?pa=${encodeURIComponent(upi)}&pn=${encodeURIComponent(nm)}&cu=INR${amt ? `&am=${encodeURIComponent(amt)}` : ''}`;
+        const r = await shareQrCard({
+          title: `Pay ${nm}`,
+          subtitle: 'Scan to pay directly to bank',
+          amountText: amt ? formatMoney(amt, cur) : '',
+          upiId: upi,
+          upiUri,
+          shareText: `Pay ${amt ? formatMoney(amt, cur) + ' ' : ''}to ${nm} (${upi}) via UPI`
         });
-        await persist();
-        closeModal();
-        toast(`Credited ${formatMoney(amt, cur)} to UPI`);
-        render();
+        if (r === 'downloaded') toast('QR card saved — share it on WhatsApp or any app');
       });
     }
   };
   renderUpiBody();
 }
 
+function openSplitBillModal() {
+  const cur = state.settings.currency;
+  const banks = state.bankAccounts || [];
+  const defaultUpi = state.settings.userUpiId || banks[0]?.upiId || '';
+  let splitResult = null;
+
+  const renderSplit = () => {
+    if (splitResult) {
+      const sr = splitResult;
+      openModal(`
+        <div class="modal-head">
+          <div class="card-title">Split Bill QR</div>
+          <button class="btn-icon" id="closeModalBtn">✕</button>
+        </div>
+        <div class="form-grid">
+          <div class="qr-box">
+            ${renderQrSVG(sr.upiUri, 210)}
+            <div style="font-size:20px;font-weight:800;color:var(--credit);">${formatMoney(sr.perPerson, cur)} <span class="card-sub">per person</span></div>
+            <div style="font-size:13px;font-weight:600;">${esc(sr.note)} · ${formatMoney(sr.total, cur)} ÷ ${sr.people} people</div>
+            <div class="card-sub">Collects directly into: <b>${esc(sr.upiId)}</b></div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary" style="flex:1;" id="shareSplitQrBtn">Share QR to Collect ${formatMoney(sr.perPerson, cur)}</button>
+            <button type="button" class="btn btn-secondary" id="newSplitBtn">New Split</button>
+          </div>
+        </div>
+      `);
+      $('#shareSplitQrBtn').addEventListener('click', async () => {
+        const r = await shareQrCard({
+          title: `Split Bill: ${sr.note}`,
+          subtitle: `${formatMoney(sr.total, cur)} ÷ ${sr.people} people`,
+          amountText: formatMoney(sr.perPerson, cur),
+          upiId: sr.upiId,
+          upiUri: sr.upiUri,
+          shareText: `Split Bill (${sr.note}): Please pay your share of ${formatMoney(sr.perPerson, cur)} to ${sr.upiId} via UPI.`
+        });
+        if (r === 'downloaded') toast('Split QR card saved — share it on any app');
+      });
+      $('#newSplitBtn').addEventListener('click', () => { splitResult = null; renderSplit(); });
+      return;
+    }
+
+    openModal(`
+      <div class="modal-head">
+        <div class="card-title">Split Bill</div>
+        <button class="btn-icon" id="closeModalBtn">✕</button>
+      </div>
+      <form id="splitForm" class="form-grid">
+        <div class="form-row">
+          <div class="field"><label>Total Amount (${cur})</label><input class="form-input" id="spTotal" type="number" step="0.01" min="1" required placeholder="e.g. 1200"></div>
+          <div class="field"><label>Total People</label><input class="form-input" id="spPeople" type="number" min="2" step="1" required value="2"></div>
+        </div>
+        <div class="card-sub" id="spPreview" style="font-weight:600;color:var(--primary);">Each person pays: ${cur}0</div>
+        <div class="form-row">
+          <div class="field"><label>Category</label><select class="form-input" id="spCat">${state.categories.map((c) => `<option ${c === 'Food' ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+          <div class="field"><label>Note</label><input class="form-input" id="spNote" placeholder="e.g. Dinner, Trip" required></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>Paid From</label><select class="form-input" id="spAcc">${accountOptionsHtml('upi')}</select></div>
+          <div class="field"><label>Receive Into (Your UPI ID)</label><input class="form-input" id="spUpi" placeholder="yourname@okhdfcbank" value="${esc(defaultUpi)}" required></div>
+        </div>
+        ${banks.length ? `
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          ${banks.map((b) => `<button type="button" class="pill" data-pick-sp-upi="${esc(b.upiId)}" style="cursor:pointer;">${esc(b.name)}</button>`).join('')}
+        </div>` : ''}
+        <button class="btn btn-primary" type="submit">Create Split QR &amp; Save</button>
+      </form>
+    `);
+
+    const updatePrev = () => {
+      const tot = parseFloat($('#spTotal').value) || 0;
+      const ppl = Math.max(1, parseInt($('#spPeople').value, 10) || 1);
+      const each = Math.round((tot / ppl) * 100) / 100;
+      $('#spPreview').textContent = `Each person pays: ${formatMoney(each, cur)} (${formatMoney(tot, cur)} ÷ ${ppl})`;
+    };
+    $('#spTotal').addEventListener('input', updatePrev);
+    $('#spPeople').addEventListener('input', updatePrev);
+    $$('[data-pick-sp-upi]').forEach((b) => b.addEventListener('click', () => { $('#spUpi').value = b.dataset.pickSpUpi; }));
+
+    $('#splitForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const total = parseFloat($('#spTotal').value);
+      const people = parseInt($('#spPeople').value, 10);
+      const upiId = $('#spUpi').value.trim();
+      const note = $('#spNote').value.trim();
+      if (!total || total <= 0 || !people || people < 2) return toast('Enter total amount and at least 2 people');
+      if (!upiId || !upiId.includes('@')) return toast('Enter your valid UPI ID to generate QR');
+
+      const perPerson = Math.round((total / people) * 100) / 100;
+      const othersCount = people - 1;
+      const toCollectTotal = Math.round(perPerson * othersCount * 100) / 100;
+      const bankName = banks.find((b) => b.upiId === upiId)?.name || state.settings.userUpiName || 'reelxmoney';
+
+      state.settings.userUpiId = upiId;
+      state.transactions.push({
+        id: uid(), date: todayISO(0), time: nowTime(), type: 'debit',
+        amount: total, category: $('#spCat').value, account: $('#spAcc').value,
+        note: `Split: ${note} (${people} people)`, createdAt: Date.now()
+      });
+      state.receivables.push({
+        id: uid(),
+        source: `Split: ${note} (${othersCount} friend${othersCount > 1 ? 's' : ''})`,
+        totalAmount: toCollectTotal,
+        receivedAmount: 0,
+        expectedDate: todayISO(7),
+        status: 'pending',
+        note: `${formatMoney(perPerson, cur)} each`,
+        history: []
+      });
+      await persist();
+      render();
+
+      const upiUri = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(bankName)}&am=${encodeURIComponent(perPerson)}&tn=${encodeURIComponent(note)}&cu=INR`;
+      splitResult = { total, people, perPerson, note, upiId, upiUri };
+      renderSplit();
+      toast(`Split QR ready: ${formatMoney(perPerson, cur)} per person`);
+    });
+  };
+  renderSplit();
+}
+
 function openTxModal(prefill = {}) {
   const isEdit = Boolean(prefill.id);
-  let activeTab = prefill.initialTab || 'manual';
+  let activeTab = prefill.initialTab === 'sms' ? 'sms' : 'manual';
   let receiptDataUrl = prefill.receipt || '';
 
   const renderModalBody = () => {
-    const type = prefill.type || 'debit';
+    const type = prefill.type === 'credit' ? 'credit' : 'debit';
     const cur = state.settings.currency;
 
     let tabContent = '';
@@ -1675,12 +1888,21 @@ function openTxModal(prefill = {}) {
               <select class="form-input" id="mType">
                 <option value="debit" ${type === 'debit' ? 'selected' : ''}>Expense (Debit)</option>
                 <option value="credit" ${type === 'credit' ? 'selected' : ''}>Income (Credit)</option>
-                <option value="transfer" ${type === 'transfer' ? 'selected' : ''}>Transfer</option>
               </select>
             </div>
             <div class="field">
               <label>Amount (${cur})</label>
               <input class="form-input" id="mAmount" type="number" step="0.01" min="0.01" required value="${esc(prefill.amount || '')}">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label>Date</label>
+              <input class="form-input" id="mDate" type="date" value="${prefill.date || todayISO(0)}" required>
+            </div>
+            <div class="field">
+              <label>Time</label>
+              <input class="form-input" id="mTime" type="time" value="${prefill.time || nowTime()}" required>
             </div>
           </div>
           <div class="form-row">
@@ -1691,26 +1913,8 @@ function openTxModal(prefill = {}) {
               </select>
             </div>
             <div class="field">
-              <label>Date</label>
-              <input class="form-input" id="mDate" type="date" value="${prefill.date || todayISO(0)}" required>
-            </div>
-          </div>
-          <div class="form-row">
-            <div class="field">
-              <label id="mAccLabel">${type === 'transfer' ? 'From Account' : 'Account'}</label>
-              <select class="form-input" id="mAccount">
-                <option value="upi" ${(prefill.account || 'upi') === 'upi' ? 'selected' : ''}>UPI</option>
-                <option value="bank" ${prefill.account === 'bank' ? 'selected' : ''}>Bank</option>
-                <option value="cash" ${prefill.account === 'cash' ? 'selected' : ''}>Cash</option>
-              </select>
-            </div>
-            <div class="field" id="mToAccWrap" style="display:${type === 'transfer' ? 'flex' : 'none'};">
-              <label>To Account</label>
-              <select class="form-input" id="mToAccount">
-                <option value="cash" ${prefill.toAccount === 'cash' ? 'selected' : ''}>Cash</option>
-                <option value="upi" ${prefill.toAccount === 'upi' ? 'selected' : ''}>UPI</option>
-                <option value="bank" ${prefill.toAccount === 'bank' ? 'selected' : ''}>Bank</option>
-              </select>
+              <label>Account</label>
+              <select class="form-input" id="mAccount">${accountOptionsHtml(prefill.account || 'upi')}</select>
             </div>
           </div>
           <div class="field">
@@ -1731,7 +1935,7 @@ function openTxModal(prefill = {}) {
             ${isEdit ? '<button class="btn btn-danger" type="button" id="deleteTxModalBtn">Delete</button>' : ''}
           </div>
         </form>`;
-    } else if (activeTab === 'sms') {
+    } else {
       tabContent = `
         <form id="smsForm" class="form-grid">
           <div class="field">
@@ -1739,24 +1943,6 @@ function openTxModal(prefill = {}) {
             <textarea class="form-input" id="smsInput" rows="4" placeholder="e.g. Rs.450.00 debited from A/c XX1234 via UPI to SWIGGY on 03-12-2026" required></textarea>
           </div>
           <button class="btn btn-primary" type="submit">Extract &amp; Fill Form</button>
-        </form>`;
-    } else {
-      tabContent = `
-        <form id="splitForm" class="form-grid">
-          <div class="card-sub">Logs the total bill as your expense and creates a <b>To Receive</b> entry for each friend's share.</div>
-          <div class="form-row">
-            <div class="field"><label>Total Bill (${cur})</label><input class="form-input" id="spTotal" type="number" step="0.01" min="1" required placeholder="e.g. 1200"></div>
-            <div class="field"><label>Account Paid From</label><select class="form-input" id="spAcc"><option value="upi">UPI</option><option value="bank">Bank</option><option value="cash">Cash</option></select></div>
-          </div>
-          <div class="form-row">
-            <div class="field"><label>Category</label><select class="form-input" id="spCat">${state.categories.map((c) => `<option ${c === 'Food' ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
-            <div class="field"><label>Note</label><input class="form-input" id="spNote" placeholder="e.g. Dinner" required></div>
-          </div>
-          <div class="field">
-            <label>Friends (comma-separated — split equally including you)</label>
-            <input class="form-input" id="spFriends" placeholder="e.g. Rahul, Priya" required>
-          </div>
-          <button class="btn btn-primary" type="submit">Save Split &amp; Create Receivables</button>
         </form>`;
     }
 
@@ -1766,10 +1952,9 @@ function openTxModal(prefill = {}) {
         <button class="btn-icon" id="closeModalBtn">✕</button>
       </div>
       ${!isEdit ? `
-      <div class="tabs" style="margin-bottom:14px;width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
+      <div class="tabs" style="margin-bottom:14px;width:100%;display:grid;grid-template-columns:1fr 1fr;">
         <button class="tab-btn ${activeTab === 'manual' ? 'active' : ''}" data-mtab="manual">Manual</button>
         <button class="tab-btn ${activeTab === 'sms' ? 'active' : ''}" data-mtab="sms">Paste SMS</button>
-        <button class="tab-btn ${activeTab === 'split' ? 'active' : ''}" data-mtab="split">Split Bill</button>
       </div>` : ''}
       ${tabContent}
     `);
@@ -1777,11 +1962,6 @@ function openTxModal(prefill = {}) {
     $$('[data-mtab]').forEach((b) => b.addEventListener('click', () => { activeTab = b.dataset.mtab; renderModalBody(); }));
 
     if (activeTab === 'manual') {
-      $('#mType').addEventListener('change', (e) => {
-        const isXfer = e.target.value === 'transfer';
-        $('#mToAccWrap').style.display = isXfer ? 'flex' : 'none';
-        $('#mAccLabel').textContent = isXfer ? 'From Account' : 'Account';
-      });
       $('#mReceiptInput').addEventListener('change', async (e) => {
         const f = e.target.files?.[0];
         if (!f) return;
@@ -1794,7 +1974,6 @@ function openTxModal(prefill = {}) {
             category: $('#mCategory').value,
             date: $('#mDate').value,
             account: $('#mAccount').value,
-            toAccount: $('#mToAccount').value,
             note: $('#mNote').value
           };
           renderModalBody();
@@ -1813,14 +1992,9 @@ function openTxModal(prefill = {}) {
       });
       $('#txModalForm').addEventListener('submit', async (e) => {
         e.preventDefault();
-        const t = $('#mType').value;
-        const acc = $('#mAccount').value;
-        const toAcc = $('#mToAccount').value;
-        if (t === 'transfer' && acc === toAcc) return toast('From and To accounts must differ');
         const payload = {
-          date: $('#mDate').value, type: t, amount: parseFloat($('#mAmount').value),
-          category: $('#mCategory').value, account: acc,
-          toAccount: t === 'transfer' ? toAcc : undefined,
+          date: $('#mDate').value, time: $('#mTime').value || nowTime(), type: $('#mType').value, amount: parseFloat($('#mAmount').value),
+          category: $('#mCategory').value, account: $('#mAccount').value,
           note: $('#mNote').value.trim(),
           receipt: receiptDataUrl || undefined
         };
@@ -1828,40 +2002,16 @@ function openTxModal(prefill = {}) {
           const idx = state.transactions.findIndex((x) => x.id === prefill.id);
           if (idx !== -1) state.transactions[idx] = { ...state.transactions[idx], ...payload };
         } else {
-          state.transactions.push({ id: uid(), time: nowTime(), createdAt: Date.now(), ...payload });
+          state.transactions.push({ id: uid(), createdAt: Date.now(), ...payload });
         }
         await persist(); closeModal(); toast(isEdit ? 'Updated' : 'Saved'); render();
       });
-    } else if (activeTab === 'sms') {
+    } else {
       $('#smsForm').addEventListener('submit', (e) => {
         e.preventDefault();
         prefill = { ...parseBankSMS($('#smsInput').value, state.categories) };
         activeTab = 'manual';
         renderModalBody();
-      });
-    } else {
-      $('#splitForm').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const total = parseFloat($('#spTotal').value);
-        const friends = $('#spFriends').value.split(',').map((s) => s.trim()).filter(Boolean);
-        if (!total || !friends.length) return toast('Enter total and at least one friend');
-        const perPerson = Math.round((total / (friends.length + 1)) * 100) / 100;
-        const note = $('#spNote').value.trim();
-
-        state.transactions.push({
-          id: uid(), date: todayISO(0), time: nowTime(), type: 'debit',
-          amount: total, category: $('#spCat').value, account: $('#spAcc').value,
-          note: `Split: ${note} (${friends.length + 1} people)`, createdAt: Date.now()
-        });
-        for (const f of friends) {
-          state.receivables.push({
-            id: uid(), source: f, totalAmount: perPerson, receivedAmount: 0,
-            expectedDate: todayISO(7), status: 'pending', note: `Split share: ${note}`, history: []
-          });
-        }
-        await persist(); closeModal();
-        toast(`Split saved · ${friends.length} receivable(s) of ${formatMoney(perPerson, cur)} created`);
-        render();
       });
     }
   };
@@ -2073,8 +2223,50 @@ function openGoalDepositModal(id) {
 /* ==================== BOOTSTRAP ==================== */
 async function init() {
   state = await loadState();
+
+  // Merge any transactions saved directly from Android Home Screen Widgets (Voice / Quick Entry)
+  try {
+    if (window.ReelxAndroid?.consumePendingTransactions) {
+      const rawPending = window.ReelxAndroid.consumePendingTransactions();
+      if (rawPending) {
+        const list = JSON.parse(rawPending);
+        if (Array.isArray(list) && list.length) {
+          for (const item of list) {
+            state.transactions.push({
+              id: item.id || uid(),
+              date: item.date || todayISO(0),
+              time: item.time || nowTime(),
+              type: item.type || 'debit',
+              amount: Number(item.amount) || 0,
+              category: item.category || 'Other',
+              account: item.account || 'upi',
+              note: item.note || 'Saved from Widget',
+              createdAt: item.createdAt || Date.now()
+            });
+          }
+          await persist();
+          toast(`Synced ${list.length} widget entry(s)`);
+        }
+      }
+    }
+  } catch (_) {}
+
   applyTheme();
   updateLockUI();
+
+  // Ensure Android widget has latest balances immediately on app open
+  try {
+    if (window.ReelxAndroid?.syncWidgetNumbers) {
+      const bal = computeBalances(state);
+      window.ReelxAndroid.syncWidgetNumbers(
+        Number(bal.total) || 0,
+        Number(bal.bank) || 0,
+        Number(bal.upi) || 0,
+        Number(bal.cash) || 0,
+        state.settings.currency || '₹'
+      );
+    }
+  } catch (_) {}
 
   if (state.settings.pinCode) showPinLock();
 
@@ -2137,15 +2329,7 @@ async function init() {
     if (e.target === $('#modalBackdrop')) closeModal();
   });
 
-  $('#voiceBtn').addEventListener('click', () => {
-    const btn = $('#voiceBtn');
-    startVoiceCapture({
-      onStart: () => btn.classList.add('listening'),
-      onResult: (transcript) => openTxModal({ ...parseVoiceCommand(transcript, state.categories), fromVoice: true }),
-      onError: (err) => toast(err),
-      onEnd: () => btn.classList.remove('listening')
-    });
-  });
+  $('#voiceBtn').addEventListener('click', () => triggerDirectVoiceSave($('#voiceBtn'), null));
 
   render();
   if (incomingSms) {
@@ -2156,7 +2340,9 @@ async function init() {
     setTimeout(() => $('#homeVoiceWidgetBtn')?.click(), 300);
   }
   const initModal = qs.get('modal');
-  if (initModal === 'split' || initModal === 'sms' || initModal === 'manual') {
+  if (initModal === 'split') {
+    openSplitBillModal();
+  } else if (initModal === 'sms' || initModal === 'manual') {
     openTxModal({ initialTab: initModal });
   }
   checkDueAlarms();

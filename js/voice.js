@@ -40,7 +40,7 @@ const KEYWORD_MAP = {
   Lending: ['lent', 'lend', 'lending', 'borrowed', 'friend', 'udhar', 'udhaar', 'dost'],
   Fees: ['fee', 'fees', 'tuition', 'course', 'school', 'college', 'coaching'],
   Bills: ['bill', 'electricity', 'bijli', 'wifi', 'broadband', 'internet', 'recharge', 'mobile', 'water', 'pani', 'gas', 'cylinder'],
-  Shopping: ['shop', 'shopping', 'clothes', 'kapde', 'amazon', 'flipkart', 'myntra', 'shoes', 'market'],
+  Shopping: ['shop', 'shopping', 'clothes', 'kapde', 'amazon', 'flipkart', 'myntra', 'shoes', 'market', 'dmart', 'd-mart', 'mart', 'mall', 'reliance', 'store'],
   Health: ['health', 'medicine', 'dawai', 'dawa', 'doctor', 'hospital', 'pharmacy', 'medical', 'clinic'],
   Salary: ['salary', 'payroll', 'stipend', 'tankhwa', 'pagar'],
   Refund: ['refund', 'cashback', 'wapas']

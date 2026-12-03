@@ -193,3 +193,117 @@ export function renderQrSVG(text, px = 210) {
     <g fill="#0f172a">${rects}</g>
   </svg>`;
 }
+
+export function renderQrCardPng({ title = 'Scan & Pay', subtitle = '', amountText = '', upiId = '', upiUri = '' }) {
+  const m = buildQRMatrix(upiUri || upiId || 'reelxmoney');
+  const n = m.length;
+  const W = 640;
+  const H = 820;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  // Clean branded card background
+  const grad = ctx.createLinearGradient(0, 0, W, H);
+  grad.addColorStop(0, '#0f172a');
+  grad.addColorStop(1, '#0f766e');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Inner white card
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.roundRect(42, 42, W - 84, H - 84, 28);
+  ctx.fill();
+
+  // Header brand
+  ctx.fillStyle = '#0f766e';
+  ctx.font = 'bold 26px system-ui, -apple-system, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('reelxmoney', W / 2, 102);
+
+  ctx.fillStyle = '#0f172a';
+  ctx.font = 'bold 30px system-ui, -apple-system, sans-serif';
+  ctx.fillText(title.slice(0, 28), W / 2, 146);
+
+  if (amountText) {
+    ctx.fillStyle = '#059669';
+    ctx.font = 'bold 42px system-ui, -apple-system, sans-serif';
+    ctx.fillText(amountText, W / 2, 200);
+  }
+
+  // Draw QR matrix crisply
+  const qrBox = 380;
+  const quiet = 3;
+  const cell = Math.floor(qrBox / (n + quiet * 2));
+  const actual = cell * (n + quiet * 2);
+  const ox = Math.floor((W - actual) / 2);
+  const oy = amountText ? 225 : 190;
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(ox, oy, actual, actual);
+  ctx.fillStyle = '#0f172a';
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      if (m[r][c] === 1) {
+        ctx.fillRect(ox + (c + quiet) * cell, oy + (r + quiet) * cell, cell, cell);
+      }
+    }
+  }
+
+  // Footer UPI ID & subtitle
+  const fy = oy + actual + 42;
+  ctx.fillStyle = '#0f172a';
+  ctx.font = 'bold 24px system-ui, -apple-system, sans-serif';
+  ctx.fillText(upiId, W / 2, fy);
+
+  if (subtitle) {
+    ctx.fillStyle = '#64748b';
+    ctx.font = '20px system-ui, -apple-system, sans-serif';
+    ctx.fillText(subtitle.slice(0, 44), W / 2, fy + 34);
+  }
+
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '18px system-ui, -apple-system, sans-serif';
+  ctx.fillText('Scan with GPay · PhonePe · Paytm · Any UPI App', W / 2, H - 68);
+
+  return canvas.toDataURL('image/png');
+}
+
+export async function shareQrCard({ title, subtitle, amountText, upiId, upiUri, shareText }) {
+  const dataUrl = renderQrCardPng({ title, subtitle, amountText, upiId, upiUri });
+  const text = shareText || `Pay ${amountText || ''} to ${upiId} via UPI (${upiUri})`;
+
+  // 1. Native Android APK Share Sheet (shows ALL installed apps)
+  if (window.ReelxAndroid?.shareImage) {
+    window.ReelxAndroid.shareImage(dataUrl.split(',')[1], text);
+    return 'android-share';
+  }
+
+  // 2. Web Share API with PNG File (Mobile Chrome / Safari)
+  try {
+    const res = await fetch(dataUrl);
+    const blob = await res.blob();
+    const file = new File([blob], 'reelxmoney-pay-qr.png', { type: 'image/png' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ title: title || 'Pay via UPI', text, files: [file] });
+      return 'web-share-file';
+    }
+    if (navigator.share) {
+      await navigator.share({ title: title || 'Pay via UPI', text });
+      return 'web-share-text';
+    }
+  } catch (err) {
+    if (err?.name === 'AbortError') return 'cancelled';
+  }
+
+  // 3. Desktop Fallback: download PNG image
+  const a = document.createElement('a');
+  a.href = dataUrl;
+  a.download = 'reelxmoney-pay-qr.png';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 300);
+  return 'downloaded';
+}
