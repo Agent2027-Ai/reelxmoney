@@ -5,7 +5,7 @@ export function isVoiceSupported() {
 export function startVoiceCapture({ onStart, onResult, onError, onEnd }) {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
-    onError?.('Voice recognition is not supported in this browser. Try Chrome or Edge.');
+    onError?.('Voice recognition is not supported in this browser. Try Chrome or Android APK.');
     return null;
   }
 
@@ -33,18 +33,82 @@ export function startVoiceCapture({ onStart, onResult, onError, onEnd }) {
 }
 
 const KEYWORD_MAP = {
-  Rent: ['rent', 'house', 'room', 'flat', 'kiraya', 'makan'],
+  Rent: ['rent', 'house', 'room', 'flat', 'kiraya', 'makan', 'pg'],
   EMI: ['emi', 'loan', 'installment', 'kist', 'kisht'],
-  Travel: ['travel', 'uber', 'ola', 'rapido', 'auto', 'bus', 'train', 'metro', 'cab', 'petrol', 'diesel', 'fuel', 'flight', 'ticket', 'safar'],
-  Food: ['food', 'lunch', 'dinner', 'breakfast', 'coffee', 'tea', 'chai', 'nashta', 'khana', 'snack', 'grocery', 'groceries', 'sabzi', 'milk', 'doodh', 'zomato', 'swiggy', 'restaurant', 'hotel'],
+  Travel: ['travel', 'uber', 'ola', 'rapido', 'auto', 'bus', 'train', 'metro', 'cab', 'petrol', 'diesel', 'fuel', 'flight', 'ticket', 'safar', 'irctc', 'fastag'],
+  Food: ['food', 'lunch', 'dinner', 'breakfast', 'coffee', 'tea', 'chai', 'nashta', 'khana', 'snack', 'grocery', 'groceries', 'sabzi', 'milk', 'doodh', 'zomato', 'swiggy', 'blinkit', 'zepto', 'bigbasket', 'restaurant', 'hotel', 'cafe', 'pizza', 'burger', 'biryani', 'samosa', 'maggi'],
   Lending: ['lent', 'lend', 'lending', 'borrowed', 'friend', 'udhar', 'udhaar', 'dost'],
-  Fees: ['fee', 'fees', 'tuition', 'course', 'school', 'college', 'coaching'],
-  Bills: ['bill', 'electricity', 'bijli', 'wifi', 'broadband', 'internet', 'recharge', 'mobile', 'water', 'pani', 'gas', 'cylinder'],
-  Shopping: ['shop', 'shopping', 'clothes', 'kapde', 'amazon', 'flipkart', 'myntra', 'shoes', 'market', 'dmart', 'd-mart', 'mart', 'mall', 'reliance', 'store'],
-  Health: ['health', 'medicine', 'dawai', 'dawa', 'doctor', 'hospital', 'pharmacy', 'medical', 'clinic'],
-  Salary: ['salary', 'payroll', 'stipend', 'tankhwa', 'pagar'],
-  Refund: ['refund', 'cashback', 'wapas']
+  Fees: ['fee', 'fees', 'tuition', 'course', 'school', 'college', 'coaching', 'exam'],
+  Bills: ['bill', 'electricity', 'bijli', 'wifi', 'broadband', 'internet', 'recharge', 'mobile', 'jio', 'airtel', 'vi', 'water', 'pani', 'gas', 'cylinder', 'netflix', 'spotify'],
+  Shopping: ['shop', 'shopping', 'clothes', 'kapde', 'amazon', 'flipkart', 'myntra', 'meesho', 'nykaa', 'shoes', 'market', 'dmart', 'd-mart', 'mart', 'mall', 'reliance', 'store', 'croma', 'zepto'],
+  Health: ['health', 'medicine', 'dawai', 'dawa', 'doctor', 'hospital', 'pharmacy', 'medical', 'clinic', 'apollo', 'pharmeasy', '1mg', 'gym', 'cult'],
+  Salary: ['salary', 'payroll', 'stipend', 'tankhwa', 'pagar', 'bonus', 'freelance'],
+  Refund: ['refund', 'cashback', 'wapas', 'return']
 };
+
+function normalizeSpokenNumbers(text) {
+  const UNITS = {
+    zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+    ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
+    sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19
+  };
+  const TENS = {
+    twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90
+  };
+  const MULTS = { hundred: 100, thousand: 1000, lakh: 100000, lac: 100000 };
+  const isNumWord = (w) => (w in UNITS) || (w in TENS) || (w in MULTS);
+
+  const tokens = (text || '').toLowerCase().split(/(\s+)/);
+  const out = [];
+  let i = 0;
+
+  while (i < tokens.length) {
+    const clean = tokens[i].replace(/[^a-z]/g, '');
+    if (!clean || !isNumWord(clean)) {
+      out.push(tokens[i]);
+      i++;
+      continue;
+    }
+
+    let total = 0;
+    let current = 0;
+    let j = i;
+    let lastNumIdx = i;
+
+    while (j < tokens.length) {
+      const tok = tokens[j];
+      if (/^\s+$/.test(tok)) { j++; continue; }
+      const w = tok.replace(/[^a-z]/g, '');
+      if (w === 'and' && j + 2 < tokens.length) {
+        const nextW = tokens[j + 2].replace(/[^a-z]/g, '');
+        if (isNumWord(nextW)) { j++; continue; }
+        break;
+      }
+      if (w in UNITS) {
+        current += UNITS[w];
+        lastNumIdx = j;
+      } else if (w in TENS) {
+        current += TENS[w];
+        lastNumIdx = j;
+      } else if (w === 'hundred') {
+        current = (current || 1) * 100;
+        lastNumIdx = j;
+      } else if (w in MULTS) {
+        total += (current || 1) * MULTS[w];
+        current = 0;
+        lastNumIdx = j;
+      } else {
+        break;
+      }
+      j++;
+    }
+
+    out.push(String(total + current));
+    i = lastNumIdx + 1;
+  }
+
+  return out.join('');
+}
 
 function detectCategory(lower, categories = []) {
   for (const cat of categories) {
@@ -58,18 +122,20 @@ function detectCategory(lower, categories = []) {
   return 'Other';
 }
 
-export function parseVoiceCommand(text, categories = []) {
-  const lower = (text || '').toLowerCase().trim();
+function isoDateOffset(days = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 
-  // Type detection (English + Hinglish)
+export function parseVoiceCommand(text, categories = [], bankAccounts = []) {
+  const lower = normalizeSpokenNumbers(text).trim();
+
   let type = 'debit';
-  if (/\b(transfer|moved|withdraw|withdrew|nikala|nikale|deposit|deposited|jama)\b/.test(lower)) {
-    type = 'transfer';
-  } else if (/\b(received|credited|got|salary|income|refund|earned|mila|mili|aaya|aaye|tankhwa|pagar)\b/.test(lower)) {
+  if (/\b(received|credited|got|salary|income|refund|earned|mila|mili|aaya|aaye|tankhwa|pagar)\b/.test(lower)) {
     type = 'credit';
   }
 
-  // Amount detection (supports "500", "1,200", "2.5k", "rs 450", "500 rupaye")
   let amount = '';
   const kMatch = lower.match(/(\d+(?:\.\d+)?)\s*k\b/);
   if (kMatch) {
@@ -79,70 +145,122 @@ export function parseVoiceCommand(text, categories = []) {
     if (numMatch) amount = numMatch[1];
   }
 
-  // Account detection
+  let date = isoDateOffset(0);
+  if (/\b(yesterday|kal)\b/.test(lower)) date = isoDateOffset(-1);
+
   let account = 'upi';
-  let toAccount = 'cash';
-  if (type === 'transfer') {
-    if (/bank\s+to\s+cash|atm|withdraw|nikala/.test(lower)) { account = 'bank'; toAccount = 'cash'; }
-    else if (/bank\s+to\s+upi/.test(lower)) { account = 'bank'; toAccount = 'upi'; }
-    else if (/cash\s+to\s+bank|deposit|jama/.test(lower)) { account = 'cash'; toAccount = 'bank'; }
-    else if (/upi\s+to\s+bank/.test(lower)) { account = 'upi'; toAccount = 'bank'; }
-    else if (/upi\s+to\s+cash/.test(lower)) { account = 'upi'; toAccount = 'cash'; }
-    else if (/cash\s+to\s+upi/.test(lower)) { account = 'cash'; toAccount = 'upi'; }
-  } else {
+  let matchedBank = false;
+  for (const b of (bankAccounts || [])) {
+    const firstWord = (b.name || '').toLowerCase().split(/\s+/)[0];
+    if (firstWord && firstWord.length >= 3 && new RegExp(`\\b${firstWord}\\b`).test(lower)) {
+      account = b.id;
+      matchedBank = true;
+      break;
+    }
+    if (b.last4 && lower.includes(b.last4)) {
+      account = b.id;
+      matchedBank = true;
+      break;
+    }
+  }
+  if (!matchedBank) {
     if (/\b(cash|nakad|nagad)\b/.test(lower)) account = 'cash';
-    else if (/\b(bank|card|account|neft|imps|netbanking|khata)\b/.test(lower)) account = 'bank';
-    else if (/\b(upi|gpay|phonepe|paytm|bhim|online)\b/.test(lower)) account = 'upi';
+    else if (/\b(bank|card|account|neft|imps|netbanking|khata)\b/.test(lower)) {
+      account = bankAccounts?.[0]?.id || 'bank';
+    } else if (/\b(upi|gpay|phonepe|paytm|bhim|online)\b/.test(lower)) {
+      account = 'upi';
+    }
   }
 
   return {
     type,
     amount,
     account,
-    toAccount,
+    date,
     category: detectCategory(lower, categories),
-    note: text.trim()
+    note: (text || '').trim()
   };
 }
 
-/* ==================== INDIAN BANK / UPI SMS PARSER ==================== */
-export function parseBankSMS(sms, categories = []) {
+/**
+ * Zero-Setup Built-in AI Voice Engine (100% Offline, Instant, Multi-Item + Hinglish + Number Words)
+ */
+export function parseMultiVoiceCommands(text, categories = [], bankAccounts = []) {
+  const cleaned = (text || '').trim();
+  if (!cleaned) return [];
+
+  const normalized = normalizeSpokenNumbers(cleaned);
+  const parts = normalized.split(/\s+(?:and|aur|also|then|plus)\s+|,\s*/i).map((s) => s.trim()).filter(Boolean);
+  const numberedParts = parts.filter((p) => /\d/.test(p));
+
+  if (numberedParts.length > 1) {
+    const globalDate = /\b(yesterday|kal)\b/i.test(cleaned) ? isoDateOffset(-1) : isoDateOffset(0);
+    return numberedParts.map((seg) => {
+      const p = parseVoiceCommand(seg, categories, bankAccounts);
+      if (!/\b(yesterday|kal|today|aaj)\b/i.test(seg)) p.date = globalDate;
+      return p;
+    }).filter((x) => parseFloat(x.amount) > 0);
+  }
+
+  const single = parseVoiceCommand(cleaned, categories, bankAccounts);
+  return parseFloat(single.amount) > 0 ? [single] : [];
+}
+
+export async function parseVoiceHybridAI(transcript, categories = [], bankAccounts = []) {
+  return parseMultiVoiceCommands(transcript, categories, bankAccounts).map((x) => ({ ...x, aiSource: 'smart-ai' }));
+}
+
+/* ==================== INDIAN BANK / UPI SMS PARSER (WITH AVL BAL & BANK LAST 4) ==================== */
+export function parseBankSMS(sms, categories = [], bankAccounts = []) {
   const text = (sms || '').trim();
   const lower = text.toLowerCase();
 
   let type = 'debit';
   if (/\b(credited|received|deposited|cr\b|refund)\b/.test(lower) && !/\b(debited|spent|paid|withdrawn|dr\b)\b/.test(lower)) {
     type = 'credit';
-  } else if (/\b(atm|withdrawn\s+at\s+atm|cash\s+withdrawal)\b/.test(lower)) {
-    type = 'transfer';
   }
 
-  // Match currency amounts like "Rs. 450.00", "INR 1,250.50", "₹500"
   let amount = '';
   const amtMatch = text.match(/(?:rs\.?|inr|₹)\s*([0-9,]+(?:\.\d{1,2})?)/i)
     || text.match(/(?:debited|credited|paid|sent|spent)\s*(?:by|with|of)?\s*(?:rs\.?|inr|₹)?\s*([0-9,]+(?:\.\d{1,2})?)/i);
-  if (amtMatch) {
-    amount = amtMatch[1].replace(/,/g, '');
+  if (amtMatch) amount = amtMatch[1].replace(/,/g, '');
+
+  let availableBalance = null;
+  const balMatch = text.match(/(?:avl\.?\s*bal|avail(?:able)?\s*bal(?:ance)?|bal(?:ance)?)\s*(?:is|:|-)?\s*(?:rs\.?|inr|₹)?\s*([0-9,]+(?:\.\d{1,2})?)/i);
+  if (balMatch) {
+    const parsedBal = parseFloat(balMatch[1].replace(/,/g, ''));
+    if (!Number.isNaN(parsedBal)) availableBalance = parsedBal;
   }
 
-  // Account / Mode
-  let account = 'bank';
-  let toAccount = 'cash';
-  if (type === 'transfer') {
-    account = 'bank';
-    toAccount = 'cash';
+  let account = 'upi';
+  const last4Match = text.match(/(?:a\/c|acct|account|card)\s*(?:no\.?)?\s*(?:xx|\*+|x+)?(\d{4})\b/i);
+  const bankLast4 = last4Match ? last4Match[1] : '';
+
+  let matchedBank = null;
+  if (bankAccounts?.length) {
+    if (bankLast4) matchedBank = bankAccounts.find((b) => b.last4 === bankLast4);
+    if (!matchedBank) {
+      matchedBank = bankAccounts.find((b) => {
+        const fw = (b.name || '').toLowerCase().split(/\s+/)[0];
+        return fw && fw.length >= 3 && lower.includes(fw);
+      });
+    }
+  }
+
+  if (matchedBank) {
+    account = matchedBank.id;
   } else if (/\b(upi|vpa|gpay|phonepe|paytm|@ok|@ybl|@ibl|@axl)\b/.test(lower)) {
     account = 'upi';
   } else if (/\bcash\b/.test(lower)) {
     account = 'cash';
+  } else {
+    account = bankAccounts?.[0]?.id || 'bank';
   }
 
-  // Extract merchant / payee
   let merchant = '';
   const merchMatch = text.match(/(?:to|at|towards|vpa|from)\s+([A-Za-z0-9@._ -]{2,32}?)(?:\s+(?:on|via|ref|upi|avl|bal|using|\.|,|;)|$)/i);
   if (merchMatch) merchant = merchMatch[1].trim();
 
-  // Extract date if DD-MM-YYYY or DD/MM/YY
   let date = '';
   const dMatch = text.match(/\b(\d{2})[-\/](\d{2})[-\/](\d{2,4})\b/);
   if (dMatch) {
@@ -150,14 +268,13 @@ export function parseBankSMS(sms, categories = []) {
     date = `${yr}-${dMatch[2]}-${dMatch[1]}`;
   }
 
-  const category = detectCategory(`${lower} ${merchant.toLowerCase()}`, categories);
-
   return {
     type,
     amount,
     account,
-    toAccount,
-    category,
+    bankLast4,
+    availableBalance,
+    category: detectCategory(`${lower} ${merchant.toLowerCase()}`, categories),
     date: date || undefined,
     note: merchant ? `SMS: ${merchant}` : text.slice(0, 60)
   };

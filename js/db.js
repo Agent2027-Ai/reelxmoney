@@ -40,17 +40,28 @@ export function createEmptyState() {
     goals: [],
     settings: {
       currency: '₹',
-      theme: 'light',
+      theme: 'dark',
       hideBalances: false,
       pinCode: '',
       userUpiId: '',
-      userUpiName: 'reelxmoney User',
+      userUpiName: 'Reelxmoney User',
+      userName: '',
       userEmail: '',
       emailVerified: false,
       msgPermissionGranted: false,
+      geminiApiKey: '',
+      gdriveClientId: '',
+      gdriveAutoBackup: false,
       backupFrequency: 'instant', // 'instant' | 'daily' | 'weekly' | 'monthly' | 'manual'
       lastBackupAt: null,
-      lastLocalSaveAt: null
+      lastLocalSaveAt: null,
+      lastVerifiedAt: null,
+      onboardingDone: false,
+      eveningReminder: true,
+      upiPayMode: 'ask', // 'ask' | 'single'
+      preferredUpiApp: 'any',
+      preferredUpiPkg: '',
+      preferredUpiName: ''
     }
   };
 }
@@ -69,14 +80,12 @@ export function createSampleState() {
       { id: uid(), name: 'New Phone', targetAmount: 45000, savedAmount: 18000, targetDate: todayISO(90) }
     ],
     transactions: [
-      { id: uid(), date: todayISO(-10), time: '09:30', type: 'credit', amount: 45000, category: 'Salary', account: 'bank', note: 'Monthly salary credited', createdAt: Date.now() - 864000000 },
-      { id: uid(), date: todayISO(-8), time: '11:00', type: 'debit', amount: 12000, category: 'Rent', account: 'bank', note: 'House rent', createdAt: Date.now() - 691200000 },
-      { id: uid(), date: todayISO(-6), time: '14:15', type: 'transfer', amount: 5000, category: 'Other', account: 'bank', toAccount: 'upi', note: 'Loaded UPI wallet', createdAt: Date.now() - 518400000 },
+      { id: uid(), date: todayISO(-10), time: '09:30', type: 'credit', amount: 45000, category: 'Salary', account: 'bank_hdfc', note: 'Monthly salary credited', createdAt: Date.now() - 864000000 },
+      { id: uid(), date: todayISO(-8), time: '11:00', type: 'debit', amount: 12000, category: 'Rent', account: 'bank_hdfc', note: 'House rent', createdAt: Date.now() - 691200000 },
       { id: uid(), date: todayISO(-5), time: '13:20', type: 'debit', amount: 380, category: 'Food', account: 'upi', note: 'Lunch with colleagues', createdAt: Date.now() - 432000000 },
       { id: uid(), date: todayISO(-4), time: '18:40', type: 'debit', amount: 1250, category: 'Travel', account: 'upi', note: 'Metro card & cab', createdAt: Date.now() - 345600000 },
-      { id: uid(), date: todayISO(-3), time: '10:05', type: 'debit', amount: 2500, category: 'Fees', account: 'bank', note: 'Course renewal fee', createdAt: Date.now() - 259200000 },
+      { id: uid(), date: todayISO(-3), time: '10:05', type: 'debit', amount: 2500, category: 'Fees', account: 'bank_hdfc', note: 'Course renewal fee', createdAt: Date.now() - 259200000 },
       { id: uid(), date: todayISO(-2), time: '19:10', type: 'debit', amount: 620, category: 'Food', account: 'cash', note: 'Groceries & fruits', createdAt: Date.now() - 172800000 },
-      { id: uid(), date: todayISO(-1), time: '16:00', type: 'transfer', amount: 2000, category: 'Other', account: 'bank', toAccount: 'cash', note: 'ATM cash withdrawal', createdAt: Date.now() - 86400000 },
       { id: uid(), date: todayISO(-1), time: '20:30', type: 'debit', amount: 450, category: 'Food', account: 'upi', note: 'Dinner order', createdAt: Date.now() - 72000000 },
       { id: uid(), date: todayISO(0), time: '09:15', type: 'debit', amount: 180, category: 'Travel', account: 'cash', note: 'Auto rickshaw', createdAt: Date.now() - 14400000 },
       { id: uid(), date: todayISO(0), time: '12:45', type: 'debit', amount: 260, category: 'Food', account: 'upi', note: 'Coffee & snacks', createdAt: Date.now() - 3600000 }
@@ -133,11 +142,9 @@ export function createSampleState() {
       }
     ],
     settings: {
+      ...createEmptyState().settings,
       currency: '₹',
-      theme: 'light',
-      gdriveClientId: '',
-      gdriveAutoBackup: false,
-      lastBackupAt: null
+      theme: 'dark'
     }
   };
 }
@@ -176,7 +183,7 @@ export async function loadState() {
       try { return normalizeState(JSON.parse(raw)); } catch (_) {}
     }
   }
-  const initial = createSampleState();
+  const initial = normalizeState(createSampleState());
   await saveState(initial);
   return initial;
 }
@@ -199,15 +206,37 @@ export async function saveState(state) {
 
 export function normalizeState(data) {
   const base = createEmptyState();
+  const bankAccounts = Array.isArray(data.bankAccounts) ? data.bankAccounts : [];
+  const openingBalances = { ...base.openingBalances, ...(data.openingBalances || {}) };
+  // Prevent orphaned legacy bank balance from inflating Combined Total once linked banks exist
+  if (bankAccounts.length > 0) openingBalances.bank = 0;
   return {
-    openingBalances: { ...base.openingBalances, ...(data.openingBalances || {}) },
-    bankAccounts: Array.isArray(data.bankAccounts) ? data.bankAccounts : [],
+    openingBalances,
+    bankAccounts,
     categories: Array.isArray(data.categories) && data.categories.length ? data.categories : [...DEFAULT_CATEGORIES],
     budgets: { ...(data.budgets || {}) },
     transactions: Array.isArray(data.transactions) ? data.transactions : [],
-    reminders: Array.isArray(data.reminders) ? data.reminders : [],
-    receivables: Array.isArray(data.receivables) ? data.receivables : [],
-    loans: Array.isArray(data.loans) ? data.loans : [],
+    reminders: Array.isArray(data.reminders)
+      ? data.reminders.map((r) => ({
+          ...r,
+          alarmEnabled: r.alarmEnabled !== false,
+          alertDaysBefore: Number.isFinite(Number(r.alertDaysBefore)) ? Math.max(0, Number(r.alertDaysBefore)) : 3
+        }))
+      : [],
+    receivables: Array.isArray(data.receivables)
+      ? data.receivables.map((r) => ({
+          ...r,
+          alertEnabled: r.alertEnabled !== false,
+          alertDaysBefore: Number.isFinite(Number(r.alertDaysBefore)) ? Math.max(0, Number(r.alertDaysBefore)) : 3
+        }))
+      : [],
+    loans: Array.isArray(data.loans)
+      ? data.loans.map((l) => ({
+          ...l,
+          alertEnabled: l.alertEnabled !== false,
+          alertDaysBefore: Number.isFinite(Number(l.alertDaysBefore)) ? Math.max(0, Number(l.alertDaysBefore)) : 3
+        }))
+      : [],
     goals: Array.isArray(data.goals) ? data.goals : [],
     settings: { ...base.settings, ...(data.settings || {}) }
   };
@@ -241,7 +270,7 @@ export function computeBalances(state) {
   }
 
   const banksSum = Object.values(bankMap).reduce((s, v) => s + v, 0);
-  bal.bankTotal = banksSum + bal.bank;
+  bal.bankTotal = state.bankAccounts?.length ? banksSum : bal.bank;
   bal.total = bal.bankTotal + bal.upi + bal.cash;
   return bal;
 }
@@ -250,4 +279,39 @@ export function formatMoney(amount, currency = '₹') {
   const num = Number(amount) || 0;
   const sign = num < 0 ? '-' : '';
   return `${sign}${currency}${Math.abs(num).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+}
+
+export function reconcileAccountBalance(state, accountId, actualBalance, sourceLabel = 'Balance Verified') {
+  const actual = Number(actualBalance);
+  if (Number.isNaN(actual)) return { changed: false, diff: 0 };
+
+  const bal = computeBalances(state);
+  let current = 0;
+  if (accountId === 'upi') current = bal.upi;
+  else if (accountId === 'cash') current = bal.cash;
+  else if (bal.banks[accountId] !== undefined) current = bal.banks[accountId];
+  else if (accountId === 'bank') current = bal.bankTotal;
+
+  const diff = Math.round((actual - current) * 100) / 100;
+  state.settings.lastVerifiedAt = new Date().toISOString();
+
+  if (Math.abs(diff) < 0.01) {
+    return { changed: false, diff: 0 };
+  }
+
+  state.transactions.push({
+    id: uid(),
+    date: todayISO(0),
+    time: nowTime(),
+    type: diff > 0 ? 'credit' : 'debit',
+    amount: Math.abs(diff),
+    category: 'Other',
+    account: accountId,
+    note: `${sourceLabel} (Exact Bal: ${formatMoney(actual, state.settings.currency)})`,
+    verified: true,
+    isAdjustment: true,
+    createdAt: Date.now()
+  });
+
+  return { changed: true, diff };
 }

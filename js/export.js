@@ -1,14 +1,23 @@
 function downloadBlob(blob, filename) {
+  // Native Android APK bridge (fixes WebView blob download restriction)
+  if (window.ReelxAndroid?.saveFile) {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const base64 = String(reader.result || '').split(',')[1] || '';
+      window.ReelxAndroid.saveFile(filename, blob.type || 'application/octet-stream', base64);
+    };
+    reader.readAsDataURL(blob);
+    return;
+  }
+
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
   document.body.appendChild(a);
   a.click();
-  setTimeout(() => {
-    URL.revokeObjectURL(url);
-    a.remove();
-  }, 500);
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 600);
 }
 
 function escHtml(str) {
@@ -45,7 +54,7 @@ export function exportExcel(rows, meta) {
   const cur = meta.currency || '₹';
 
   const xmlRows = rows.map((r) => {
-    const mode = r.type === 'transfer' ? `${r.account.toUpperCase()} -> ${r.toAccount.toUpperCase()}` : r.account.toUpperCase();
+    const mode = r.accountLabel || (r.type === 'transfer' ? `${r.account.toUpperCase()} -> ${r.toAccount.toUpperCase()}` : r.account.toUpperCase());
     const debit = r.type === 'debit' ? Number(r.amount).toFixed(2) : '';
     const credit = r.type === 'credit' ? Number(r.amount).toFixed(2) : '';
     const xfer = r.type === 'transfer' ? Number(r.amount).toFixed(2) : '';
@@ -110,7 +119,7 @@ export function exportWord(rows, meta) {
   const cur = meta.currency || '₹';
 
   const trs = rows.map((r) => {
-    const mode = r.type === 'transfer' ? `${r.account.toUpperCase()} &rarr; ${r.toAccount.toUpperCase()}` : r.account.toUpperCase();
+    const mode = r.accountLabel || (r.type === 'transfer' ? `${r.account.toUpperCase()} &rarr; ${r.toAccount.toUpperCase()}` : r.account.toUpperCase());
     return `<tr>
       <td>${escHtml(r.date)}${r.time ? `<br><span style="color:#666;font-size:10px;">${escHtml(r.time)}</span>` : ''}</td>
       <td><b>${escHtml(r.category)}</b><br><span style="color:#555;font-size:11px;">${escHtml(r.note || '')}</span></td>
@@ -180,31 +189,31 @@ export function exportPDF(rows, meta) {
     cmds.push('0.93 0.95 0.97 rg');
     cmds.push(`${margin} ${y - 4} ${pageW - margin * 2} 18 re f`);
     cmds.push('0.1 0.14 0.22 rg');
-    cmds.push(`BT /F2 8.5 Tf ${margin + 4} ${y} Td (DATE) Tj ET`);
-    cmds.push(`BT /F2 8.5 Tf ${margin + 68} ${y} Td (CATEGORY & NOTE) Tj ET`);
-    cmds.push(`BT /F2 8.5 Tf ${margin + 275} ${y} Td (MODE) Tj ET`);
-    cmds.push(`BT /F2 8.5 Tf ${margin + 345} ${y} Td (DEBIT) Tj ET`);
-    cmds.push(`BT /F2 8.5 Tf ${margin + 410} ${y} Td (CREDIT) Tj ET`);
-    cmds.push(`BT /F2 8.5 Tf ${margin + 470} ${y} Td (BALANCE) Tj ET`);
+    cmds.push(`BT /F2 8.5 Tf ${margin + 4} ${y} Td (DATE & TIME) Tj ET`);
+    cmds.push(`BT /F2 8.5 Tf ${margin + 96} ${y} Td (CATEGORY & NOTE) Tj ET`);
+    cmds.push(`BT /F2 8.5 Tf ${margin + 286} ${y} Td (MODE) Tj ET`);
+    cmds.push(`BT /F2 8.5 Tf ${margin + 356} ${y} Td (DEBIT) Tj ET`);
+    cmds.push(`BT /F2 8.5 Tf ${margin + 416} ${y} Td (CREDIT) Tj ET`);
+    cmds.push(`BT /F2 8.5 Tf ${margin + 474} ${y} Td (BALANCE) Tj ET`);
 
     y -= 18;
     for (const r of chunk) {
-      const desc = `${r.category}${r.note ? ' - ' + r.note : ''}`.slice(0, 38);
-      const mode = r.type === 'transfer' ? `${r.account}->${r.toAccount}`.toUpperCase() : r.account.toUpperCase();
+      const desc = `${r.category}${r.note ? ' - ' + r.note : ''}`.slice(0, 32);
+      const mode = (r.accountLabel || (r.type === 'transfer' ? `${r.account}->${r.toAccount}`.toUpperCase() : r.account.toUpperCase())).slice(0, 12);
       const debit = r.type === 'debit' ? `Rs.${Number(r.amount).toLocaleString('en-IN')}` : '-';
       const credit = r.type === 'credit' ? `Rs.${Number(r.amount).toLocaleString('en-IN')}` : '-';
       const bal = `Rs.${Number(r.runningBalance || 0).toLocaleString('en-IN')}`;
 
       cmds.push('0.12 0.16 0.23 rg');
-      cmds.push(`BT /F1 7.5 Tf ${margin + 4} ${y} Td (${escPdf(r.date + (r.time ? ' ' + r.time : ''))}) Tj ET`);
-      cmds.push(`BT /F1 8 Tf ${margin + 68} ${y} Td (${escPdf(desc)}) Tj ET`);
-      cmds.push(`BT /F1 8 Tf ${margin + 275} ${y} Td (${escPdf(mode)}) Tj ET`);
+      cmds.push(`BT /F1 7 Tf ${margin + 4} ${y} Td (${escPdf(r.date + (r.time ? ' ' + r.time : ''))}) Tj ET`);
+      cmds.push(`BT /F1 7.8 Tf ${margin + 96} ${y} Td (${escPdf(desc)}) Tj ET`);
+      cmds.push(`BT /F1 7.8 Tf ${margin + 286} ${y} Td (${escPdf(mode)}) Tj ET`);
       cmds.push('0.75 0.15 0.15 rg');
-      cmds.push(`BT /F1 8 Tf ${margin + 345} ${y} Td (${escPdf(debit)}) Tj ET`);
+      cmds.push(`BT /F1 7.8 Tf ${margin + 356} ${y} Td (${escPdf(debit)}) Tj ET`);
       cmds.push('0.02 0.52 0.35 rg');
-      cmds.push(`BT /F1 8 Tf ${margin + 410} ${y} Td (${escPdf(credit)}) Tj ET`);
+      cmds.push(`BT /F1 7.8 Tf ${margin + 416} ${y} Td (${escPdf(credit)}) Tj ET`);
       cmds.push('0.12 0.16 0.23 rg');
-      cmds.push(`BT /F1 8 Tf ${margin + 470} ${y} Td (${escPdf(bal)}) Tj ET`);
+      cmds.push(`BT /F1 7.8 Tf ${margin + 474} ${y} Td (${escPdf(bal)}) Tj ET`);
 
       // Subtle row divider
       cmds.push('0.88 0.90 0.93 RG 0.4 w');
