@@ -1,21 +1,24 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#0f172a">
-  <title>reelxmoney — Minimal Offline Finance</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#09090b">
+  <title>Reelxmoney — Smart Offline Finance</title>
   <link rel="manifest" href="./manifest.json">
   <link rel="icon" href="./icon-192.png" type="image/png">
   <link rel="apple-touch-icon" href="./icon-192.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <!-- Optional 4-Digit PIN Lock Overlay -->
   <div id="pinOverlay" class="pin-overlay hidden">
     <div class="pin-card">
-      <img src="./icon-192.png" alt="reelxmoney" class="pin-logo">
-      <div class="pin-title">reelxmoney</div>
+      <img src="./icon-192.png" alt="Reelxmoney" class="pin-logo">
+      <div class="pin-title">Reelxmoney</div>
       <div class="pin-sub" id="pinPrompt">Enter your 4-digit PIN</div>
       <div class="pin-dots" id="pinDots">
         <span></span><span></span><span></span><span></span>
@@ -31,17 +34,20 @@
 
   <!-- Payment Alarm Banner -->
   <div id="alarmBanner" class="alarm-banner hidden">
-    <div id="alarmBannerText" style="font-weight:600;">Upcoming Payment Alarm</div>
-    <button class="btn btn-sm" style="background:#fff;color:#b91c1c;" id="stopAlarmBtn">Dismiss</button>
+    <div id="alarmBannerText" style="font-weight:600;flex:1;">Upcoming Payment Alarm</div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <button class="btn btn-sm hidden" style="background:#10b981;color:#fff;" id="payAlarmNowBtn">Pay Now</button>
+      <button class="btn btn-sm" style="background:#fff;color:#b91c1c;" id="stopAlarmBtn">Dismiss</button>
+    </div>
   </div>
 
   <div class="app-shell">
     <aside class="sidebar">
       <div class="brand">
-        <img src="./icon-192.png" alt="reelxmoney">
+        <img src="./icon-192.png" alt="Reelxmoney">
         <div>
-          <div class="brand-name">reelxmoney</div>
-          <div class="brand-sub">Offline Finance</div>
+          <div class="brand-name">Reelxmoney</div>
+          <div class="brand-sub">Smart Offline Finance</div>
         </div>
       </div>
 
@@ -56,7 +62,7 @@
         </button>
         <button class="nav-btn" data-view="analytics">
           <svg class="ico" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9h-9V3zm2 0v7h7a7 7 0 0 0-7-7z"/></svg>
-          Spend
+          Analytics
         </button>
         <button class="nav-btn" data-view="calendar">
           <svg class="ico" viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zm3-2v4m8-4v4M3 10h18"/></svg>
@@ -64,12 +70,12 @@
         </button>
         <button class="nav-btn" data-view="loans">
           <svg class="ico" viewBox="0 0 24 24"><path d="M12 3a7 7 0 0 0-7 7v4l-2 2v1h18v-1l-2-2v-4a7 7 0 0 0-7-7zm-2 16a2 2 0 0 0 4 0"/></svg>
-          Plan
+          Goals &amp; Plan
           <span id="dueBadge" class="badge" style="display:none;">0</span>
         </button>
         <button class="nav-btn" data-view="settings">
-          <svg class="ico" viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm7.4-2.1a7.7 7.7 0 0 0 0-1.8l2-1.5-2-3.4-2.3.9a7.4 7.4 0 0 0-1.6-.9L15 3.7h-4l-.5 2.5a7.4 7.4 0 0 0-1.6.9l-2.3-.9-2 3.4 2 1.5a7.7 7.7 0 0 0 0 1.8l-2 1.5 2 3.4 2.3-.9a7.4 7.4 0 0 0 1.6.9l.5 2.5h4l.5-2.5a7.4 7.4 0 0 0 1.6-.9l2.3.9 2-3.4-2-1.5z"/></svg>
-          Settings
+          <svg class="ico" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2m8-10a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"/></svg>
+          Profile &amp; Settings
         </button>
       </nav>
 
@@ -93,10 +99,11 @@
           <span class="topbar-brand">Reelxmoney</span>
         </div>
         <div class="topbar-actions">
-          <button class="btn-mic" id="voiceBtn" title="Speak to record expense (English or Hinglish)" aria-label="Voice Add">
+          <button class="btn-mic" id="voiceBtn" title="AI Voice Add (English or Hinglish)" aria-label="AI Voice Add">
             <svg class="ico" viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zm7 9a7 7 0 0 1-14 0m7 7v3m-4 0h8"/></svg>
           </button>
-          <button class="btn btn-primary btn-sm" id="addTxBtn">+ Add</button>
+          <button class="btn btn-primary btn-sm desktop-add-btn" id="addTxBtn">+ Add</button>
+          <button class="avatar-btn" id="profileAvatarBtn" title="Profile & Settings">R</button>
         </div>
       </header>
 
@@ -104,6 +111,7 @@
     </div>
   </div>
 
+  <!-- Reference-Style Bottom Nav with Centered Indigo + FAB -->
   <nav class="bottom-nav">
     <button class="active" data-view="home">
       <svg class="ico" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
@@ -111,23 +119,18 @@
     </button>
     <button data-view="statement">
       <svg class="ico" viewBox="0 0 24 24"><path d="M6 3h12a1 1 0 0 1 1 1v16l-3-2-2 2-2-2-2 2-2-2-3 2V4a1 1 0 0 1 1-1zm3 5h6m-6 4h6"/></svg>
-      <span>Statement</span>
+      <span>Ledger</span>
+    </button>
+    <button class="nav-fab" id="fabAddBtn" aria-label="Add Entry">
+      <svg class="fab-plus" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5v15M4.5 12h15"/></svg>
     </button>
     <button data-view="analytics">
       <svg class="ico" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9h-9V3zm2 0v7h7a7 7 0 0 0-7-7z"/></svg>
-      <span>Spend</span>
-    </button>
-    <button data-view="calendar">
-      <svg class="ico" viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM3 10h18"/></svg>
-      <span>Calendar</span>
+      <span>Analytics</span>
     </button>
     <button data-view="loans">
-      <svg class="ico" viewBox="0 0 24 24"><path d="M12 3a7 7 0 0 0-7 7v4l-2 2v1h18v-1l-2-2v-4a7 7 0 0 0-7-7z"/></svg>
-      <span>Plan</span>
-    </button>
-    <button data-view="settings">
-      <svg class="ico" viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm8-3a8 8 0 1 1-16 0 8 8 0 0 1 16 0z"/></svg>
-      <span>Settings</span>
+      <svg class="ico" viewBox="0 0 24 24"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg>
+      <span>Goals</span>
     </button>
   </nav>
 

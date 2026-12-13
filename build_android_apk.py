@@ -57,8 +57,8 @@ android {
         applicationId "com.reelxmoney.app"
         minSdk 24
         targetSdk 34
-        versionCode 4
-        versionName "2.1.0"
+        versionCode 6
+        versionName "3.1.0"
     }
 
     signingConfigs {
@@ -104,6 +104,7 @@ write('app/src/main/AndroidManifest.xml', """
 
     <application
         android:allowBackup="true"
+        android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:label="Reelxmoney"
@@ -179,6 +180,12 @@ write('app/src/main/AndroidManifest.xml', """
         </provider>
 
     </application>
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="upi" />
+        </intent>
+    </queries>
 </manifest>
 """)
 
@@ -505,6 +512,8 @@ public class MainActivity extends Activity {
         }
 
         webView = new WebView(this);
+        webView.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null);
+        webView.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
         setContentView(webView);
 
         WebSettings s = webView.getSettings();
@@ -530,7 +539,11 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
                 String scheme = uri.getScheme();
-                if (scheme != null && (scheme.equals("upi") || scheme.equals("mailto") || scheme.equals("tel"))) {
+                if (scheme != null && scheme.equals("tel")) {
+                    try { startActivity(new Intent(Intent.ACTION_DIAL, uri)); } catch (Exception ignored) {}
+                    return true;
+                }
+                if (scheme != null && (scheme.equals("upi") || scheme.equals("tez") || scheme.equals("phonepe") || scheme.equals("paytmmp") || scheme.equals("bhim") || scheme.equals("credpay") || scheme.equals("mailto") || scheme.equals("sms"))) {
                     try { startActivity(new Intent(Intent.ACTION_VIEW, uri)); } catch (Exception ignored) {}
                     return true;
                 }
@@ -610,11 +623,113 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String getInstalledUpiApps() {
+            try {
+                android.content.pm.PackageManager pm = ctx.getPackageManager();
+                Intent upiIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("upi://pay"));
+                java.util.List<android.content.pm.ResolveInfo> list = pm.queryIntentActivities(upiIntent, 0);
+                org.json.JSONArray arr = new org.json.JSONArray();
+                java.util.Set<String> seen = new java.util.HashSet<>();
+                for (android.content.pm.ResolveInfo ri : list) {
+                    if (ri.activityInfo == null) continue;
+                    String pkg = ri.activityInfo.packageName;
+                    if (pkg == null || seen.contains(pkg)) continue;
+                    seen.add(pkg);
+                    CharSequence label = ri.loadLabel(pm);
+                    org.json.JSONObject obj = new org.json.JSONObject();
+                    obj.put("pkg", pkg);
+                    obj.put("name", label != null ? label.toString() : pkg);
+                    arr.put(obj);
+                }
+                return arr.toString();
+            } catch (Exception e) {
+                return "[]";
+            }
+        }
+
+        @JavascriptInterface
+        public void openUpiPay(String upiUri, String packageName) {
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(upiUri));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                if (packageName != null && !packageName.isEmpty()) {
+                    i.setPackage(packageName);
+                    try {
+                        ctx.startActivity(i);
+                        return;
+                    } catch (Exception notInstalled) {
+                        i.setPackage(null);
+                    }
+                }
+                ctx.startActivity(Intent.createChooser(i, "Pay with UPI").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (Exception e) {
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                    android.widget.Toast.makeText(ctx, "No UPI app found on device", android.widget.Toast.LENGTH_SHORT).show()
+                );
+            }
+        }
+
+        @JavascriptInterface
         public void openNotificationAccess() {
             try {
                 Intent i = new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS");
                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 ctx.startActivity(i);
+            } catch (Exception ignored) {}
+        }
+
+        @JavascriptInterface
+        public void saveFile(String filename, String mimeType, String base64Data) {
+            try {
+                byte[] bytes = android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    android.content.ContentValues cv = new android.content.ContentValues();
+                    cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, filename);
+                    cv.put(android.provider.MediaStore.Downloads.MIME_TYPE, mimeType != null ? mimeType : "application/octet-stream");
+                    cv.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/Reelxmoney");
+                    Uri uri = ctx.getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (uri != null) {
+                        try (java.io.OutputStream os = ctx.getContentResolver().openOutputStream(uri)) {
+                            if (os != null) os.write(bytes);
+                        }
+                    }
+                } else {
+                    java.io.File dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
+                    if (!dir.exists()) dir.mkdirs();
+                    java.io.File out = new java.io.File(dir, filename);
+                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                        fos.write(bytes);
+                    }
+                }
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                    android.widget.Toast.makeText(ctx, "Saved to Downloads: " + filename, android.widget.Toast.LENGTH_LONG).show()
+                );
+            } catch (Exception e) {
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                    android.widget.Toast.makeText(ctx, "Download failed: " + e.getMessage(), android.widget.Toast.LENGTH_LONG).show()
+                );
+            }
+        }
+
+        @JavascriptInterface
+        public void shareFile(String filename, String mimeType, String base64Data, String shareText) {
+            try {
+                byte[] bytes = android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT);
+                java.io.File dir = new java.io.File(ctx.getCacheDir(), "shared_qr");
+                if (!dir.exists()) dir.mkdirs();
+                java.io.File out = new java.io.File(dir, filename);
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                    fos.write(bytes);
+                }
+                Uri uri = androidx.core.content.FileProvider.getUriForFile(ctx, "com.reelxmoney.app.fileprovider", out);
+                Intent share = new Intent(Intent.ACTION_SEND);
+                share.setType(mimeType != null ? mimeType : "application/json");
+                share.putExtra(Intent.EXTRA_STREAM, uri);
+                if (shareText != null && !shareText.isEmpty()) share.putExtra(Intent.EXTRA_TEXT, shareText);
+                share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Intent chooser = Intent.createChooser(share, "Save Backup to Google Drive");
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(chooser);
             } catch (Exception ignored) {}
         }
 

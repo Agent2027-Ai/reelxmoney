@@ -4,8 +4,8 @@
   "description": "Minimal, lightweight 100% offline personal finance tracker for Bank, UPI & Cash.",
   "start_url": "./index.html",
   "display": "standalone",
-  "background_color": "#0b1120",
-  "theme_color": "#0f172a",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
   "icons": [
     {
       "src": "./icon-192.png",
